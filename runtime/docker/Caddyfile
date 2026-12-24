@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# Caddy auto-TLS reverse proxy for the single-host Community runtime.
+# Local compose and AWS bootstrap both export ERP_DOMAIN (see .env / bootstrap-host.sh).
+
+{$ERP_DOMAIN:localhost} {
+	encode gzip zstd
+
+	# Longpolling / websocket (gevent)
+	handle /websocket* {
+		reverse_proxy erp:8072 {
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	handle /longpolling* {
+		reverse_proxy erp:8072 {
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	# Primary HTTP
+	handle {
+		reverse_proxy erp:8069 {
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	header {
+		# Harden basic response headers; TLS is terminated here.
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

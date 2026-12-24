@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# Shared-host packing manifest (kind: SharedHost).
+# Drives runtime/scripts/shared-tenant.sh → Compose + Caddy + DB init.
+# HIPAA / PHI tenants must NOT be listed here — use mode: dedicated + profile: hipaa.
+
+apiVersion: optivantage.erp/v1alpha1
+kind: SharedHost
+
+metadata:
+  name: demo-shared
+
+spec:
+  # local = per-tenant Postgres containers; rds = shared private RDS endpoint
+  database_mode: local
+  rds_host: shared-db
+  rds_port: 5432
+  erp_image_prefix: optivantage-erp-community
+
+  tenants:
+    - name: demo-alpha
+      domain: alpha.shared.example.com
+      odoo_version: "18.0"
+    - name: demo-beta
+      domain: beta.shared.example.com
+      odoo_version: "18.0"
+    - name: sandbox-one
+      domain: sb1.shared.example.com
+      odoo_version: "19.0"
+    - name: internal-ops
+      domain: ops.shared.example.com
+      odoo_version: "18.0"

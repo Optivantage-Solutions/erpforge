@@ -1,0 +1,26 @@
+---
+description: HIPAA profile expectations for agents on this platform
+globs:
+  - "**/tenant.yaml"
+  - "**/hipaa*/**"
+alwaysApply: false
+---
+
+# HIPAA profile checklist for agents
+
+When `spec.profile: hipaa` in `tenant.yaml`:
+
+- `mode` must be `dedicated` (never `shared-host`; PHI uses `hipaa-overlay`)
+- `database.backup_retention_days >= 35`
+- `database.force_ssl: true`
+- `agent_guardrails.allow_prod_write: false`
+- `agent_guardrails.allow_prod_phi_read: false`
+- `staging.mail_capture: mailpit` (trap email — never real patient relays)
+- `staging.disable_crons: true` (or `neutralize_on_refresh: true`)
+- Staging refreshes must neutralize SQL + filestore before use
+- Prefer `hipaa_audit` / `erpforge hipaa-audit` for account evidence (KMS CMK +
+  rotation, S3 public-access block + TLS-only, RDS private + force_ssl,
+  EC2 IMDSv2, no SG port 22, CloudTrail active)
+
+Run `erpforge validate` after any tenant.yaml edit. Do not weaken guardrails
+without an explicit human security review.

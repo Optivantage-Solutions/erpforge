@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: Apache-2.0
+# Local / single-host development: Caddy (auto-TLS) → Community HTTP + longpolling.
+# Compatible with Odoo Community 18/19/20 via ODOO_VERSION build arg.
+# For AWS/RDS dedicated hosts use docker-compose.aws.yml + bootstrap-host.sh.
+# Optional Mailpit profile for staging mail capture (never for PHI production).
+
+name: erpforge
+
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      ERP_DOMAIN: ${ERP_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      erp:
+        condition: service_healthy
+    networks:
+      - frontend
+
+  erp:
+    # Prefer IMAGE_URI when set (registry); otherwise build/tag locally.
+    image: ${IMAGE_URI:-erpforge-community:${ODOO_VERSION:-20.0}}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ODOO_VERSION: ${ODOO_VERSION:-20.0}
+        ODOO_SOURCE_REF: ${ODOO_SOURCE_REF:-}
+    # Multi-arch (linux/arm64 + linux/amd64) is produced via Dockerfile TARGETARCH
+    # and `docker buildx build --platform linux/arm64,linux/amd64`.
+    restart: unless-stopped
+    expose:
+      - "8069"
+      - "8072"
+    environment:
+      HOST: ${DB_HOST:-db}
+      PORT: ${DB_PORT:-5432}
+      USER: ${DB_USER:-erp}
+      PASSWORD: ${DB_PASSWORD:-erp}
+      POSTGRES_DB: ${DB_NAME:-erp}
+    volumes:
+      - filestore:/var/lib/erp/filestore
+      - erp_logs:/var/log/erp
+      - ./addons/private:/opt/erp/custom/src/private:ro
+      - ./addons/private:/mnt/extra-addons:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8069/web/login >/dev/null || exit 1",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - frontend
+      - backend
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-erp}
+      POSTGRES_USER: ${DB_USER:-erp}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-erp}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+    # Local compose only — production RDS is private (see docker-compose.aws.yml).
+
+  # Staging-only mail capture (profile: mailpit). Do not enable for PHI production.
+  mailpit:
+    image: axllent/mailpit:v1.21
+    profiles: ["mailpit", "staging"]
+    restart: unless-stopped
+    ports:
+      - "8025:8025"
+    expose:
+      - "1025"
+    networks:
+      - backend
+
+volumes:
+  filestore:
+  pgdata:
+  erp_logs:
+  caddy_data:
+  caddy_config:
+
+networks:
+  frontend:
+  backend:

@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Optivantage-Solutions/erpforge/raw/main/examples/tenant.schema.json",
+  "title": "ErpForge Tenant Manifest",
+  "type": "object",
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "optivantage.erp/v1alpha1"
+    },
+    "kind": {
+      "const": "Tenant"
+    },
+    "metadata": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 3, "maxLength": 63 },
+        "environment": {
+          "type": "string",
+          "enum": ["dev", "staging", "production"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "spec": {
+      "type": "object",
+      "required": ["mode", "profile", "odoo_version", "compute", "database"],
+      "additionalProperties": true,
+      "properties": {
+        "mode": { "type": "string", "enum": ["dedicated", "shared-host"] },
+        "profile": { "type": "string", "enum": ["standard", "hipaa"] },
+        "odoo_version": {
+          "type": "string",
+          "enum": ["18.0", "19.0", "20.0"]
+        },
+        "domain": { "type": "string" },
+        "compute": {
+          "type": "object",
+          "required": ["instance_type"],
+          "properties": {
+            "instance_type": { "type": "string", "pattern": "^t4g\\." },
+            "root_volume_gb": { "type": "integer", "minimum": 8 },
+            "filestore_volume_gb": { "type": "integer", "minimum": 1 },
+            "enable_ssm": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        },
+        "database": {
+          "type": "object",
+          "required": ["instance_class"],
+          "properties": {
+            "instance_class": { "type": "string", "pattern": "^db\\.t4g\\." },
+            "engine_version": { "type": "string" },
+            "allocated_storage_gb": { "type": "integer", "minimum": 20 },
+            "multi_az": { "type": "boolean" },
+            "backup_retention_days": { "type": "integer", "minimum": 1 },
+            "deletion_protection": { "type": "boolean" },
+            "force_ssl": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        },
+        "storage": { "type": "object" },
+        "staging": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "neutralize_on_refresh": { "type": "boolean" },
+            "scrub_filestore": { "type": "boolean" },
+            "mail_capture": { "type": "string" },
+            "disable_crons": { "type": "boolean" },
+            "auto_destroy_after_days": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 90
+            },
+            "neutralize": {
+              "type": "object",
+              "properties": {
+                "extra_rules": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["table", "column"],
+                    "properties": {
+                      "table": { "type": "string", "minLength": 1 },
+                      "column": { "type": "string", "minLength": 1 },
+                      "strategy": {
+                        "type": "string",
+                        "enum": [
+                          "tokenize",
+                          "hash_email",
+                          "hash_phone",
+                          "hash_login",
+                          "hash_vat",
+                          "null",
+                          "empty",
+                          "preserve_admin_hash_rest",
+                          "reset_password"
+                        ]
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        },
+        "agent_guardrails": {
+          "type": "object",
+          "properties": {
+            "allow_prod_write": { "type": "boolean", "default": false },
+            "allow_prod_phi_read": { "type": "boolean", "default": false },
+            "allow_staging_shell": { "type": "boolean", "default": true },
+            "require_human_approval_for_apply": { "type": "boolean" },
+            "allowed_actions": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "denied_actions": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "github_oidc": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "repository": { "type": "string" },
+                "allowed_refs": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                }
+              },
+              "additionalProperties": true
+            }
+          },
+          "additionalProperties": true
+        },
+        "shared_host": {
+          "type": "object",
+          "description": "Optional packing hints when mode is shared-host",
+          "properties": {
+            "host_name": { "type": "string", "minLength": 3 },
+            "isolated_network": { "type": "boolean" },
+            "dedicated_db_role": { "type": "boolean" }
+          },
+          "additionalProperties": true
+        }
+      }
+    }
+  }
+}

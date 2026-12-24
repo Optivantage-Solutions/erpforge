@@ -1,0 +1,21 @@
+---
+description: Always work in neutralized staging before any production promotion
+globs:
+  - "**/addons/**"
+  - "**/*.py"
+  - "**/tenant.yaml"
+alwaysApply: false
+---
+
+# Staging-first development
+
+1. Refresh or create staging with `staging_refresh` / `staging_create` (dry-run
+   first in unfamiliar repos).
+2. Confirm neutralization ran (`neutralize_on_refresh`, Mailpit, crons off).
+3. Iterate with `erp_shell` and `erp_test` against **staging** only.
+4. Open a PR; let CI + staging workflow prove the change.
+5. Only then call `deploy_promote` — never bypass PR/main review when
+   `allow_prod_write: false`.
+
+If a task seems to require production shell or unredacted PHI, **stop** and ask
+a human. The control plane will refuse those actions in code.

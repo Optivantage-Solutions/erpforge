@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shared-tenant"
+version = "0.1.0b0"
+description = "Render isolated multi-tenant Compose stacks for optivantage shared-host"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.8",
+]
+
+[project.scripts]
+shared-tenant = "shared_tenant.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shared_tenant*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

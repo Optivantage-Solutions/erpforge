@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+# Shared-host edge: Caddy reverse proxy with automatic per-domain HTTPS.
+# Per-tenant stacks are rendered under tenants/<name>/ by shared-tenant helper.
+# Compatible with Odoo Community 18/19/20 via ODOO_VERSION build args on tenants.
+
+name: optivantage-shared-host
+
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - edge
+      # Tenant networks are attached at render time via compose overlays /
+      # `docker network connect` documented in README; CI validates base config.
+
+  # Optional host-local Postgres for database_mode=local (profile: local-db).
+  # Production shared-host typically uses private RDS instead.
+  shared-db:
+    image: postgres:16-alpine
+    profiles: ["local-db"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${SHARED_DB_USER:-erp_admin}
+      POSTGRES_PASSWORD: ${SHARED_DB_PASSWORD:-changeme}
+      POSTGRES_DB: postgres
+    volumes:
+      - shared_pgdata:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - edge
+
+volumes:
+  caddy_data:
+  caddy_config:
+  shared_pgdata:
+
+networks:
+  edge:
+    name: optivantage_shared_edge
+    driver: bridge

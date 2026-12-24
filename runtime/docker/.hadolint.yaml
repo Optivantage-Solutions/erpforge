@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+ignored:
+  - DL3008 # apt packages without pin — base image security updates preferred
+  - DL3009 # delete apt lists — handled explicitly
+  - DL3013 # pip without pin — requirements.txt from upstream Community pins
+  - DL3018 # apk — not used
+  - DL3022 # COPY --from (multi-stage) is intentional
+failure-threshold: warning

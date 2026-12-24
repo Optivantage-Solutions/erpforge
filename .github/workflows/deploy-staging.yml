@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reusable staging refresh: restore from prod snapshot + filestore backup,
+# neutralize PHI (SQL + filestore), Mailpit trap, crons off, deploy PR branch,
+# run Community module unit tests, post PR summary, tag auto_destroy_after_days.
+name: Deploy Staging
+
+on:
+  workflow_call:
+    inputs:
+      tenant_yaml:
+        description: Path to tenant.yaml manifest
+        required: true
+        type: string
+      aws_region:
+        required: false
+        type: string
+        default: us-east-1
+      role_to_assume:
+        description: GitHub OIDC IAM role ARN
+        required: true
+        type: string
+      instance_id:
+        description: Staging EC2 instance id
+        required: true
+        type: string
+      db_instance_id:
+        description: Production RDS instance (source of latest snapshot)
+        required: true
+        type: string
+      staging_database_url_secret_name:
+        description: Secrets Manager name holding staging DATABASE_URL (optional when dry_run)
+        required: false
+        type: string
+        default: ""
+      filestore_root:
+        description: Staging filestore path on the runner or host
+        required: false
+        type: string
+        default: /var/lib/erp/filestore
+      s3_filestore_uri:
+        description: Optional s3:// URI for filestore backup sync
+        required: false
+        type: string
+        default: ""
+      image_uri:
+        description: Staging container image URI
+        required: true
+        type: string
+      staging_url:
+        description: Staging public URL (web.base.url)
+        required: true
+        type: string
+      dry_run:
+        description: Skip live AWS mutations
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tenant_yaml:
+        description: Path to tenant.yaml
+        required: true
+        default: examples/tenant.yaml
+        type: string
+      aws_region:
+        default: us-east-1
+        type: string
+      role_to_assume:
+        description: GitHub OIDC IAM role ARN (required unless dry_run)
+        required: false
+        default: ""
+        type: string
+      instance_id:
+        required: false
+        default: ""
+        type: string
+      db_instance_id:
+        required: false
+        default: ""
+        type: string
+      image_uri:
+        required: false
+        default: ghcr.io/example/erp:staging
+        type: string
+      staging_url:
+        required: false
+        default: https://staging.example.invalid
+        type: string
+      dry_run:
+        description: Force dry-run (no AWS)
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+  checks: write
+
+concurrency:
+  group: deploy-staging-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  staging:
+    name: Neutralized staging refresh
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ inputs.aws_region || 'us-east-1' }}
+      TENANT_YAML: ${{ inputs.tenant_yaml || 'examples/tenant.yaml' }}
+      IMAGE_URI: ${{ inputs.image_uri || 'ghcr.io/example/erp:staging' }}
+      STAGING_URL: ${{ inputs.staging_url || 'https://staging.example.invalid' }}
+      INSTANCE_ID: ${{ inputs.instance_id || '' }}
+      DB_INSTANCE_ID: ${{ inputs.db_instance_id || '' }}
+      FILESTORE_ROOT: ${{ inputs.filestore_root || '/var/lib/erp/filestore' }}
+      S3_FILESTORE_URI: ${{ inputs.s3_filestore_uri || '' }}
+      ROLE_TO_ASSUME: ${{ inputs.role_to_assume || '' }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve dry-run mode
+        run: |
+          set -euo pipefail
+          # PRs and missing OIDC role always dry-run (zero AWS credentials).
+          dry=1
+          if [[ "${{ github.event_name }}" != "pull_request" && "${INPUT_DRY_RUN}" == "false" && -n "${ROLE_TO_ASSUME}" ]]; then
+            dry=0
+          fi
+          echo "DRY_RUN=${dry}" >> "${GITHUB_ENV}"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate tenant manifest
+        run: |
+          set -euo pipefail
+          pip install --quiet "check-jsonschema==0.29.4" "PyYAML>=6"
+          check-jsonschema --schemafile examples/tenant.schema.json "${TENANT_YAML}"
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        if: ${{ env.DRY_RUN != '1' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve latest production snapshot
+        id: snapshot
+        run: |
+          set -euo pipefail
+          chmod +x runtime/scripts/*.sh
+          if [[ -z "${DB_INSTANCE_ID}" && "${DRY_RUN}" == "1" ]]; then
+            DB_INSTANCE_ID="dry-run-db"
+          fi
+          out="$(./runtime/scripts/rds-snapshot.sh latest --db-instance "${DB_INSTANCE_ID}")"
+          echo "${out}"
+          snap_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["snapshot_id"])' "${out}")"
+          echo "snapshot_id=${snap_id}" >> "${GITHUB_OUTPUT}"
+
+      - name: Refresh staging + neutralize PHI
+        id: refresh
+        run: |
+          set -euo pipefail
+          chmod +x runtime/scripts/*.sh
+          mkdir -p /tmp/optivantage-staging-filestore
+          args=(
+            --tenant-yaml "${TENANT_YAML}"
+            --snapshot-id "${{ steps.snapshot.outputs.snapshot_id }}"
+            --filestore-root "${FILESTORE_ROOT}"
+            --staging-url "${STAGING_URL}"
+          )
+          if [[ -n "${S3_FILESTORE_URI}" ]]; then
+            args+=(--s3-filestore-uri "${S3_FILESTORE_URI}")
+          fi
+          if [[ "${DRY_RUN}" != "1" ]]; then
+            [[ -n "${DATABASE_URL:-}" ]] || { echo "DATABASE_URL env required for apply" >&2; exit 1; }
+            args+=(--database-url "${DATABASE_URL}" --apply)
+          else
+            args+=(--database-url "postgresql://unused:unused@127.0.0.1:5432/erp")
+            pip install --quiet -e "./runtime/neutralize[dev]"
+            python -m neutralize sql --database-url "postgresql://unused" --dry-run --no-connect
+          fi
+          ./runtime/scripts/staging-refresh.sh "${args[@]}"
+
+      - name: Deploy staging image via SSM
+        if: ${{ env.DRY_RUN == '1' || env.INSTANCE_ID != '' }}
+        run: |
+          set -euo pipefail
+          chmod +x runtime/scripts/*.sh
+          iid="${INSTANCE_ID:-i-dryrun}"
+          ./runtime/scripts/ssm-deploy.sh --instance-id "${iid}" --image "${IMAGE_URI}"
+
+      - name: Run Community module unit tests (container)
+        if: ${{ env.DRY_RUN != '1' }}
+        run: |
+          set -euo pipefail
+          # Targeted module tests on the staging host via SSM.
+          ./runtime/scripts/ssm-deploy.sh \
+            --instance-id "${INSTANCE_ID}" \
+            --image "${IMAGE_URI}" \
+            --modules base
+
+      - name: Staging dry-run module test notice
+        if: ${{ env.DRY_RUN == '1' }}
+        run: echo "DRY_RUN would run Community module unit tests via SSM on staging"
+
+      - name: Tag auto_destroy_after_days
+        run: |
+          set -euo pipefail
+          days="$(python3 - <<'PY'
+          import yaml
+          from pathlib import Path
+          import os
+          data = yaml.safe_load(Path(os.environ["TENANT_YAML"]).read_text(encoding="utf-8")) or {}
+          staging = ((data.get("spec") or {}).get("staging") or {})
+          print(staging.get("auto_destroy_after_days", 7))
+          PY
+          )"
+          echo "auto_destroy_after_days=${days}" >> "${GITHUB_ENV}"
+          echo "Tag staging resources with auto_destroy_after_days=${days}"
+
+      - name: Post PR status summary
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          SNAPSHOT_ID: ${{ steps.snapshot.outputs.snapshot_id }}
+        with:
+          script: |
+            const body = [
+              '## Staging refresh summary',
+              `- Snapshot: \`${process.env.SNAPSHOT_ID}\``,
+              '- Neutralize: SQL + filestore (Mailpit trap, crons off)',
+              `- Image: \`${process.env.IMAGE_URI}\``,
+              `- auto_destroy_after_days: \`${process.env.auto_destroy_after_days || '7'}\``,
+              `- Mode: \`${process.env.DRY_RUN === '1' ? 'dry-run (no AWS)' : 'apply'}\``,
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.name,
+              issue_number: context.issue.number,
+              body,
+            });

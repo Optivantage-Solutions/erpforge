@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+# Sample tenant blueprint for mode: shared-host (Phase 4).
+# Non-HIPAA only — profile must be standard. HIPAA requires dedicated + overlay.
+
+apiVersion: optivantage.erp/v1alpha1
+kind: Tenant
+
+metadata:
+  name: demo-alpha
+  environment: production
+
+spec:
+  # Packed onto a shared Graviton host with isolated Docker network + DB role
+  mode: shared-host
+
+  # Hard rule: shared-host + hipaa is rejected by erpforge validate
+  profile: standard
+
+  odoo_version: "18.0"
+  domain: alpha.shared.example.com
+
+  compute:
+    # Shared host sizing (host-level); tenant packs onto t4g.large / t4g.xlarge
+    instance_type: t4g.large
+    root_volume_gb: 40
+    filestore_volume_gb: 50
+    enable_ssm: true
+
+  database:
+    # On shared-host this describes the shared RDS (or local Postgres) footprint
+    instance_class: db.t4g.small
+    engine_version: "16"
+    allocated_storage_gb: 50
+    multi_az: false
+    backup_retention_days: 7
+    deletion_protection: false
+    force_ssl: true
+
+  storage:
+    backup_bucket_prefix: demo-alpha-erp-backups
+    lifecycle_noncurrent_days: 90
+
+  staging:
+    enabled: true
+    neutralize_on_refresh: false
+    scrub_filestore: false
+    mail_capture: mailpit
+    disable_crons: true
+    auto_destroy_after_days: 7
+    neutralize:
+      extra_rules: []
+
+  agent_guardrails:
+    allow_prod_write: false
+    allow_prod_phi_read: false
+    allow_staging_shell: true
+    github_oidc:
+      enabled: true
+      repository: Optivantage-Solutions/erpforge
+      allowed_refs:
+        - refs/heads/main
+    require_human_approval_for_apply: true
+    allowed_actions:
+      - plan
+      - validate
+      - neutralize-dry-run
+    denied_actions:
+      - destroy
+      - disable-deletion-protection
+
+  shared_host:
+    host_name: demo-shared
+    # Isolation guarantees enforced by the shared-host runtime renderer
+    isolated_network: true
+    dedicated_db_role: true

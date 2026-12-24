@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+# IaC security scanning for ErpForge.
+compact: true
+framework:
+  - terraform
+quiet: false
+download-external-modules: false
+evaluate-variables: true
+soft-fail: false
+
+# Intentional architecture choices documented in docs/architecture.md
+skip-check:
+  # Public 80/443 on the app SG is required for TLS/ACME; SSH remains closed.
+  - CKV_AWS_24
+  - CKV_AWS_260
+  - CKV2_AWS_5
+  # Phase 1: app host in public subnet (no NAT); public IP required for egress/ingress.
+  - CKV_AWS_88
+  - CKV_AWS_130
+  # Phase 1 skips Interface VPC endpoints / NAT by design (cost).
+  - CKV2_AWS_11
+  - CKV2_AWS_12
+  # RDS enhanced monitoring / Performance Insights / detailed EC2 monitoring optional.
+  - CKV_AWS_118
+  - CKV_AWS_353
+  - CKV_AWS_129
+  - CKV_AWS_126
+  # CloudWatch log group CMK is wired for HIPAA; standard profile uses AWS-managed.
+  - CKV_AWS_158
+  # S3 access logging attached in HIPAA example root after bucket creation.
+  - CKV_AWS_18
+  - CKV2_AWS_61
+  # Cross-region replication / event notifications / secret rotation = Phase 2+.
+  - CKV_AWS_144
+  - CKV2_AWS_62
+  - CKV2_AWS_57
+  # AZ data source expands by region; az_count slices explicitly to N zones.
+  - CKV_AWS_394
+  # Describe/list IAM APIs for GitHub OIDC require Resource "*" by AWS design.
+  - CKV_AWS_356
+  - CKV_AWS_108
+  - CKV_AWS_111
+  # Multi-AZ is operator-configurable (cost); default false in examples.
+  - CKV_AWS_157
+  # CloudTrail SNS topic optional for Phase 1 (CW Logs + S3 already wired).
+  - CKV_AWS_252
+  # ECR not used in Phase 1.
+  - CKV_AWS_136

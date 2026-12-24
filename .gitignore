@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Shared-host render artifacts (may contain generated DB passwords)
+runtime/docker/shared-host/tenants/*/
+runtime/docker/shared-host/Caddyfile.d/*.caddy
+runtime/docker/shared-host/initdb/*.sql
+runtime/docker/shared-host/caddy-networks.override.yml
+!runtime/docker/shared-host/tenants/.gitkeep
+!runtime/docker/shared-host/Caddyfile.d/.gitkeep
+!runtime/docker/shared-host/initdb/.gitkeep
+
+# Local secrets and credentials — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials
+aws-credentials
+.aws/
+
+# Terraform / OpenTofu
+**/.terraform/
+**/.terraform.lock.hcl
+**/terraform.tfstate
+**/terraform.tfstate.*
+**/terraform.tfvars
+**/terraform.tfvars.json
+**/*.auto.tfvars
+**/*.auto.tfvars.json
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# OpenTofu-specific
+**/.tofu/
+**/tofu.tfstate
+**/tofu.tfstate.*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Node / tooling
+node_modules/
+.npm/
+
+# Docker
+*.tar
+*.tar.gz
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# CI / local lint caches
+.tflint.d/.cache/
+.checkov/
+.trivy/
+
+# Runtime local data
+runtime/docker/data/
+runtime/docker/filestore/
+*.log

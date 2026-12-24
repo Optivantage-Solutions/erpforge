@@ -1,0 +1,263 @@
+# SPDX-License-Identifier: Apache-2.0
+# Reusable production deploy: GitHub OIDC → AWS, pre-deploy RDS snapshot,
+# SSM container deploy (zero SSH), healthcheck, automated rollback hook.
+name: Deploy Production
+
+on:
+  workflow_call:
+    inputs:
+      tenant_yaml:
+        description: Path to tenant.yaml manifest
+        required: true
+        type: string
+      aws_region:
+        description: AWS region
+        required: false
+        type: string
+        default: us-east-1
+      role_to_assume:
+        description: GitHub OIDC IAM role ARN
+        required: true
+        type: string
+      instance_id:
+        description: Target EC2 instance id
+        required: true
+        type: string
+      db_instance_id:
+        description: RDS DB instance identifier
+        required: true
+        type: string
+      image_uri:
+        description: Full container image URI to deploy (ECR or GHCR)
+        required: true
+        type: string
+      healthcheck_url:
+        description: Public HTTPS base URL for /web/health
+        required: true
+        type: string
+      upgrade_modules:
+        description: Comma-separated Community modules to upgrade (-u)
+        required: false
+        type: string
+        default: ""
+      previous_image_uri:
+        description: Previous image URI for automated rollback
+        required: false
+        type: string
+        default: ""
+      registry:
+        description: Container registry (ghcr or ecr)
+        required: false
+        type: string
+        default: ghcr
+      dry_run:
+        description: When true, skip live AWS mutations (CI / plan mode)
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      # Optional — only needed when pushing to a private GHCR from a caller repo.
+      GHCR_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tenant_yaml:
+        description: Path to tenant.yaml manifest
+        required: true
+        default: examples/tenant.yaml
+        type: string
+      aws_region:
+        description: AWS region
+        required: true
+        default: us-east-1
+        type: string
+      role_to_assume:
+        description: GitHub OIDC IAM role ARN
+        required: true
+        type: string
+      instance_id:
+        description: Target EC2 instance id
+        required: true
+        type: string
+      db_instance_id:
+        description: RDS DB instance identifier
+        required: true
+        type: string
+      image_uri:
+        description: Full container image URI to deploy
+        required: true
+        type: string
+      healthcheck_url:
+        description: Public HTTPS base URL
+        required: true
+        type: string
+      upgrade_modules:
+        description: Modules to upgrade
+        required: false
+        default: ""
+        type: string
+      previous_image_uri:
+        description: Previous image for rollback
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: Skip live AWS mutations
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+concurrency:
+  group: deploy-prod-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-manifest:
+    name: Validate tenant.yaml
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate schema
+        env:
+          TENANT_YAML: ${{ inputs.tenant_yaml }}
+        run: |
+          set -euo pipefail
+          pip install --quiet "check-jsonschema==0.29.4"
+          test -f "${TENANT_YAML}"
+          check-jsonschema --schemafile examples/tenant.schema.json "${TENANT_YAML}"
+
+  deploy:
+    name: OIDC deploy + healthcheck
+    needs: validate-manifest
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ inputs.aws_region }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve dry-run mode
+        run: |
+          set -euo pipefail
+          if [[ "${INPUT_DRY_RUN}" == "true" ]]; then
+            echo "DRY_RUN=1" >> "${GITHUB_ENV}"
+          else
+            echo "DRY_RUN=0" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        if: ${{ env.DRY_RUN != '1' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role_to_assume }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Login to Amazon ECR
+        if: ${{ env.DRY_RUN != '1' && inputs.registry == 'ecr' }}
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push ARM64 image
+        if: ${{ env.DRY_RUN != '1' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: runtime/docker
+          file: runtime/docker/Dockerfile
+          push: true
+          platforms: linux/arm64
+          tags: ${{ inputs.image_uri }}
+          build-args: |
+            ODOO_VERSION=18.0
+
+      - name: Dry-run image tag notice
+        if: ${{ env.DRY_RUN == '1' }}
+        run: |
+          echo "DRY_RUN would build/push ARM64 image ${{ inputs.image_uri }}"
+
+      - name: Pre-deploy RDS snapshot
+        id: snapshot
+        run: |
+          set -euo pipefail
+          chmod +x runtime/scripts/*.sh
+          out="$(./runtime/scripts/rds-snapshot.sh create \
+            --db-instance "${{ inputs.db_instance_id }}" \
+            --commit "${GITHUB_SHA}")"
+          echo "${out}"
+          echo "snapshot_json=${out}" >> "${GITHUB_OUTPUT}"
+          snap_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["snapshot_id"])' "${out}")"
+          echo "snapshot_id=${snap_id}" >> "${GITHUB_OUTPUT}"
+          ./runtime/scripts/rds-snapshot.sh wait --snapshot-id "${snap_id}"
+
+      - name: Deploy via AWS SSM SendCommand
+        id: deploy
+        run: |
+          set -euo pipefail
+          chmod +x runtime/scripts/*.sh
+          args=(
+            --instance-id "${{ inputs.instance_id }}"
+            --image "${{ inputs.image_uri }}"
+          )
+          modules="${{ inputs.upgrade_modules }}"
+          if [[ -n "${modules}" ]]; then
+            args+=(--modules "${modules}")
+          fi
+          ./runtime/scripts/ssm-deploy.sh "${args[@]}"
+
+      - name: HTTP + DB healthcheck
+        id: health
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          chmod +x runtime/scripts/*.sh
+          ./runtime/scripts/healthcheck.sh --url "${{ inputs.healthcheck_url }}"
+
+      - name: Automated rollback on healthcheck failure
+        if: ${{ steps.health.outcome == 'failure' }}
+        env:
+          PREV_IMAGE: ${{ inputs.previous_image_uri }}
+          SNAPSHOT_ID: ${{ steps.snapshot.outputs.snapshot_id }}
+        run: |
+          set -euo pipefail
+          echo "::error::Healthcheck failed — initiating rollback"
+          if [[ -n "${PREV_IMAGE}" ]]; then
+            ./runtime/scripts/ssm-deploy.sh \
+              --instance-id "${{ inputs.instance_id }}" \
+              --image "${PREV_IMAGE}"
+          else
+            echo "No previous_image_uri provided; skipped container rollback"
+          fi
+          cat <<EOF
+          Rollback snapshot hook:
+            Snapshot: ${SNAPSHOT_ID}
+            Restore (manual / Phase 3 automation):
+              aws rds restore-db-instance-from-db-snapshot \\
+                --db-instance-identifier <staging-or-recovery-id> \\
+                --db-snapshot-identifier ${SNAPSHOT_ID}
+          EOF
+          exit 1
+
+      - name: Deploy summary
+        if: always()
+        run: |
+          cat <<EOF
+          ## Production deploy summary
+          - Image: ${{ inputs.image_uri }}
+          - Snapshot: ${{ steps.snapshot.outputs.snapshot_id }}
+          - Health: ${{ steps.health.outcome }}
+          - Dry-run: ${{ inputs.dry_run }}
+          EOF

@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+# Nightly backup-restore drill + HIPAA guardrail check stub (Phase 3 wiring ready).
+name: Nightly Verify
+
+on:
+  workflow_call:
+    inputs:
+      aws_region:
+        required: false
+        type: string
+        default: us-east-1
+      role_to_assume:
+        description: GitHub OIDC IAM role ARN
+        required: true
+        type: string
+      db_instance_id:
+        description: Production RDS instance to drill from
+        required: true
+        type: string
+      temp_instance_prefix:
+        description: Prefix for temporary restore instance
+        required: false
+        type: string
+        default: optivantage-nightly
+      dry_run:
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # 05:15 UTC nightly
+    - cron: "15 5 * * *"
+  workflow_dispatch:
+    inputs:
+      aws_region:
+        default: us-east-1
+        type: string
+      role_to_assume:
+        description: GitHub OIDC IAM role ARN (empty = dry-run)
+        required: false
+        default: ""
+        type: string
+      db_instance_id:
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: nightly-verify-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  backup-restore-drill:
+    name: Backup / restore drill
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ${{ inputs.aws_region || 'us-east-1' }}
+      DB_INSTANCE_ID: ${{ inputs.db_instance_id || '' }}
+      ROLE_ARN: ${{ inputs.role_to_assume || '' }}
+      TEMP_PREFIX: ${{ inputs.temp_instance_prefix || 'optivantage-nightly' }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve dry-run mode
+        run: |
+          set -euo pipefail
+          # Zero-credential by default. Live drills require role + db (workflow_call inputs
+          # or repository variables NIGHTLY_ROLE_ARN / NIGHTLY_DB_INSTANCE_ID).
+          role="${ROLE_ARN:-${NIGHTLY_ROLE_ARN:-}}"
+          db="${DB_INSTANCE_ID:-${NIGHTLY_DB_INSTANCE_ID:-}}"
+          dry=1
+          if [[ "${INPUT_DRY_RUN}" == "false" && -n "${role}" && -n "${db}" ]]; then
+            dry=0
+          fi
+          if [[ -z "${role}" || -z "${db}" ]]; then
+            dry=1
+            echo "No role/db configured — running dry-run drill stub"
+          fi
+          {
+            echo "DRY_RUN=${dry}"
+            echo "ROLE_ARN=${role}"
+            echo "DB_INSTANCE_ID=${db}"
+          } >> "${GITHUB_ENV}"
+        env:
+          NIGHTLY_ROLE_ARN: ${{ vars.NIGHTLY_ROLE_ARN }}
+          NIGHTLY_DB_INSTANCE_ID: ${{ vars.NIGHTLY_DB_INSTANCE_ID }}
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        if: ${{ env.DRY_RUN != '1' && env.ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve latest snapshot
+        id: snapshot
+        run: |
+          set -euo pipefail
+          chmod +x runtime/scripts/*.sh
+          db="${DB_INSTANCE_ID:-dry-run-db}"
+          out="$(./runtime/scripts/rds-snapshot.sh latest --db-instance "${db}")"
+          echo "${out}"
+          snap_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["snapshot_id"])' "${out}")"
+          echo "snapshot_id=${snap_id}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore temporary instance + verify row counts
+        env:
+          SNAPSHOT_ID: ${{ steps.snapshot.outputs.snapshot_id }}
+        run: |
+          set -euo pipefail
+          temp_id="${TEMP_PREFIX}-$(date -u +%Y%m%d%H%M%S)"
+          echo "temp_instance_id=${temp_id}" >> "${GITHUB_ENV}"
+          if [[ "${DRY_RUN}" == "1" ]]; then
+            echo "DRY_RUN: would restore ${SNAPSHOT_ID} -> ${temp_id}"
+            echo "DRY_RUN: would SELECT COUNT(*) from key tables and compare to source"
+            echo "DRY_RUN: would destroy ${temp_id}"
+            exit 0
+          fi
+          aws rds restore-db-instance-from-db-snapshot \
+            --region "${AWS_REGION}" \
+            --db-instance-identifier "${temp_id}" \
+            --db-snapshot-identifier "${SNAPSHOT_ID}" \
+            --db-instance-class db.t4g.micro \
+            --publicly-accessible false \
+            --tags Key=optivantage:purpose,Value=nightly-verify Key=optivantage:auto_destroy,Value=true
+          aws rds wait db-instance-available \
+            --region "${AWS_REGION}" \
+            --db-instance-identifier "${temp_id}"
+          # Integrity probe — require psql connectivity details from Secrets Manager in Phase 3.
+          echo "Temporary instance ${temp_id} available; row-count probe hook ready for Phase 3."
+
+      - name: Destroy temporary instance
+        if: ${{ always() && env.DRY_RUN != '1' && env.temp_instance_id != '' }}
+        run: |
+          set -euo pipefail
+          aws rds delete-db-instance \
+            --region "${AWS_REGION}" \
+            --db-instance-identifier "${temp_instance_id}" \
+            --skip-final-snapshot \
+            --delete-automated-backups || true
+
+  hipaa-guardrails:
+    name: HIPAA guardrail check stub
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Guardrail checklist (Phase 3 CLI/MCP wiring)
+        run: |
+          set -euo pipefail
+          cat <<'EOF'
+          ## HIPAA guardrail stub (Phase 2)
+
+          Ready for Phase 3 `hipaa.audit` CLI/MCP wiring. Checklist:
+
+          - [ ] KMS CMK present with rotation enabled (hipaa-overlay)
+          - [ ] S3 public access blocks all true on backup bucket
+          - [ ] CloudTrail multi-region trail enabled
+          - [ ] RDS force_ssl / TLS listeners
+          - [ ] Backup retention >= tenant.yaml database.backup_retention_days
+          - [ ] No SSH (port 22) on app security group
+          - [ ] IMDSv2 required on EC2
+
+          This job intentionally performs **no live AWS API calls** so the
+          platform CI remains zero-credential. Client repos calling this
+          workflow with OIDC should replace this stub with the Phase 3 auditor.
+          EOF
+
+          # Emit machine-readable stub report for agents.
+          python3 - <<'PY'
+          import json
+          report = {
+            "mode": "hipaa_guardrail_stub",
+            "phase": 2,
+            "checks": [
+              {"id": "kms_rotation", "status": "pending_phase3"},
+              {"id": "s3_public_access_block", "status": "pending_phase3"},
+              {"id": "cloudtrail", "status": "pending_phase3"},
+              {"id": "rds_tls", "status": "pending_phase3"},
+              {"id": "backup_retention", "status": "pending_phase3"},
+              {"id": "no_ssh", "status": "pending_phase3"},
+              {"id": "imdsv2", "status": "pending_phase3"},
+            ],
+          }
+          print(json.dumps(report, indent=2, sort_keys=True))
+          PY

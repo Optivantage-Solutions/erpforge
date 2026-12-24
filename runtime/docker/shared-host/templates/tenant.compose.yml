@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rendered per-tenant stack for shared-host packing.
+# Isolation: this tenant's containers share ONLY network optivantage_tenant_{{TENANT}}.
+# Caddy joins that network via the generated caddy-networks.override.yml.
+# Other tenants never attach to this network — no container-to-container crosstalk.
+# Placeholders: {{TENANT}}, {{DOMAIN}}, {{ODOO_VERSION}}, {{DB_USER}},
+# {{DB_PASSWORD}}, {{DB_NAME}}, {{DB_HOST}}, {{DB_PORT}}, {{ERP_IMAGE}},
+# {{NETWORK_INTERNAL}}
+
+name: tenant-{{TENANT}}
+
+services:
+  erp-{{TENANT}}:
+    image: {{ERP_IMAGE}}
+    restart: unless-stopped
+    hostname: erp-{{TENANT}}
+    expose:
+      - "8069"
+      - "8072"
+    environment:
+      HOST: {{DB_HOST}}
+      USER: {{DB_USER}}
+      PASSWORD: {{DB_PASSWORD}}
+      POSTGRES_DB: {{DB_NAME}}
+    volumes:
+      - filestore_{{TENANT}}:/var/lib/erp/filestore
+      - logs_{{TENANT}}:/var/log/erp
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8069/web/login >/dev/null || exit 1",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    networks:
+      - tenant_{{TENANT}}
+
+  db-{{TENANT}}:
+    image: postgres:16-alpine
+    profiles: ["local-db"]
+    restart: unless-stopped
+    hostname: db-{{TENANT}}
+    environment:
+      POSTGRES_DB: {{DB_NAME}}
+      POSTGRES_USER: {{DB_USER}}
+      POSTGRES_PASSWORD: {{DB_PASSWORD}}
+    volumes:
+      - pgdata_{{TENANT}}:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - tenant_{{TENANT}}
+
+volumes:
+  filestore_{{TENANT}}:
+  logs_{{TENANT}}:
+  pgdata_{{TENANT}}:
+
+networks:
+  tenant_{{TENANT}}:
+    name: optivantage_tenant_{{TENANT}}
+    driver: bridge
+    internal: {{NETWORK_INTERNAL}}

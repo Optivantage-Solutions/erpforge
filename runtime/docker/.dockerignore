@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+data/
+filestore/
+**/.git
+**/__pycache__
+*.pyc
+*.md
+.env
+.env.*
+addons/private/**
+!addons/private/.gitkeep

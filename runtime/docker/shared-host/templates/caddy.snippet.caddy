@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# Per-tenant HTTPS site block (auto TLS via Caddy).
+# Placeholders: {{DOMAIN}}, {{TENANT}}
+
+{{DOMAIN}} {
+	encode gzip zstd
+
+	handle /websocket* {
+		reverse_proxy erp-{{TENANT}}:8072
+	}
+
+	handle /longpolling* {
+		reverse_proxy erp-{{TENANT}}:8072
+	}
+
+	handle {
+		reverse_proxy erp-{{TENANT}}:8069
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

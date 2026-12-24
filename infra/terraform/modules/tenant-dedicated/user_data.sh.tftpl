@@ -1,0 +1,118 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Idempotent Amazon Linux 2023 ARM64 (t4g) bootstrap for ErpForge dedicated hosts.
+# Terraform templatefile: escape bash $${name} as $${name}; leave $(cmd)
+# command substitutions as a single dollar (doubling before '(' is NOT
+# rewritten and breaks cloud-init bash near unexpected token '(').
+set -euo pipefail
+
+log() { printf '[erpforge-bootstrap] %s\n' "$*" >&2; }
+
+ERP_ROOT="$${ERP_ROOT:-/opt/erpforge}"
+LOG_DIR="$${LOG_DIR:-/var/log/erpforge}"
+COMPOSE_PLUGIN_VERSION="$${COMPOSE_PLUGIN_VERSION:-v2.32.4}"
+
+log "starting host bootstrap"
+
+# SSM agent ships on AL2023; ensure it is enabled for zero-SSH access.
+systemctl enable --now amazon-ssm-agent 2>/dev/null || true
+
+dnf install -y docker git jq unzip
+
+# Docker Compose v2 CLI plugin (ARM64/aarch64). Prefer packaged plugin when present.
+install_compose_plugin() {
+  local plugin_dir="/usr/libexec/docker/cli-plugins"
+  local plugin_bin="$${plugin_dir}/docker-compose"
+  mkdir -p "$${plugin_dir}"
+  if [[ -x "$${plugin_bin}" ]] && docker compose version >/dev/null 2>&1; then
+    log "docker compose plugin already present"
+    return 0
+  fi
+  if dnf install -y docker-compose-plugin 2>/dev/null; then
+    if docker compose version >/dev/null 2>&1; then
+      log "installed docker-compose-plugin via dnf"
+      return 0
+    fi
+  fi
+  local arch
+  arch="$(uname -m)"
+  case "$${arch}" in
+    aarch64|arm64) arch=aarch64 ;;
+    x86_64|amd64) arch=x86_64 ;;
+    *) log "unsupported arch for compose plugin: $${arch}"; return 1 ;;
+  esac
+  curl -fsSL \
+    "https://github.com/docker/compose/releases/download/$${COMPOSE_PLUGIN_VERSION}/docker-compose-linux-$${arch}" \
+    -o "$${plugin_bin}"
+  chmod +x "$${plugin_bin}"
+  docker compose version
+}
+
+install_compose_plugin
+
+systemctl enable --now docker
+usermod -aG docker ec2-user 2>/dev/null || true
+
+# Directory layout used by runtime/scripts/bootstrap-host.sh and docker-compose.aws.yml.
+mkdir -p \
+  "$${ERP_ROOT}/runtime" \
+  "$${ERP_ROOT}/addons" \
+  "$${ERP_ROOT}/filestore" \
+  "$${ERP_ROOT}/caddy" \
+  "$${LOG_DIR}"
+chmod 755 "$${ERP_ROOT}" "$${ERP_ROOT}/runtime" "$${ERP_ROOT}/addons" "$${ERP_ROOT}/caddy"
+chmod 750 "$${ERP_ROOT}/filestore" "$${LOG_DIR}"
+
+# Attach/mount dedicated filestore volume when present (Nitro maps xvdf → nvmeXn1).
+mount_filestore() {
+  local mount_point="$${ERP_ROOT}/filestore"
+  local device=""
+  local candidate
+  for candidate in /dev/xvdf /dev/nvme1n1 /dev/nvme2n1; do
+    if [[ -b "$${candidate}" ]]; then
+      device="$${candidate}"
+      break
+    fi
+  done
+  if [[ -z "$${device}" ]]; then
+    # Wait briefly for EBS attachment on first boot.
+    for _ in $(seq 1 30); do
+      for candidate in /dev/xvdf /dev/nvme1n1 /dev/nvme2n1; do
+        if [[ -b "$${candidate}" ]]; then
+          device="$${candidate}"
+          break 2
+        fi
+      done
+      sleep 2
+    done
+  fi
+  if [[ -z "$${device}" ]]; then
+    log "no filestore block device found; using root volume path $${mount_point}"
+    return 0
+  fi
+  if ! blkid "$${device}" >/dev/null 2>&1; then
+    log "formatting $${device} as xfs"
+    mkfs.xfs -f "$${device}"
+  fi
+  local uuid
+  uuid="$(blkid -s UUID -o value "$${device}")"
+  mkdir -p "$${mount_point}"
+  if ! grep -q " $${mount_point} " /etc/fstab 2>/dev/null; then
+    echo "UUID=$${uuid} $${mount_point} xfs defaults,nofail 0 2" >> /etc/fstab
+  fi
+  if ! mountpoint -q "$${mount_point}"; then
+    mount "$${mount_point}"
+  fi
+  log "filestore mounted at $${mount_point} from $${device}"
+}
+
+mount_filestore
+
+# Marker for bootstrap-host.sh / operators.
+cat > "$${ERP_ROOT}/bootstrap-meta.env" <<META
+ERPFORGE_BOOTSTRAPPED=1
+ERPFORGE_NAME_PREFIX=${name_prefix}
+META
+chmod 644 "$${ERP_ROOT}/bootstrap-meta.env"
+
+log "host bootstrap complete; docker=$(docker --version); compose=$(docker compose version)"

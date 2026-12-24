@@ -1,0 +1,45 @@
+---
+description: Safe ops on ErpForge — staging-first, HIPAA guardrails
+globs:
+alwaysApply: true
+---
+
+# erpforge safe operations
+
+This platform is an agent-native alternative to click-around hosting panels.
+Use the `erpforge` CLI or the local `erpforge` MCP server — do not improvise raw
+AWS console changes for routine deploy/test/log flows.
+
+## Hard rules (enforced in code, not just prompts)
+
+1. **Staging first.** Develop, shell, and test only on **neutralized staging**.
+2. **No production shell.** `erpforge shell` / MCP `erp_shell` is hard-refused on
+   production. Never attempt `odoo-bin shell` against prod.
+3. **No silent prod writes.** When `agent_guardrails.allow_prod_write: false`
+   (default), never direct-mutate production. Promote via PR → `main` →
+   `deploy_promote` / `erpforge deploy` (GitHub Actions `workflow_dispatch` only).
+4. **No prod PHI reads.** When `allow_prod_phi_read: false` (default), do not
+   request unredacted production data. Production logs from `erp_logs` /
+   `erpforge logs` are **always redacted** (secrets, tokens, emails, phones, SSN,
+   common PHI patterns).
+5. **Validate before PR.** Run `erpforge validate` and `erpforge test` (or MCP
+   `erp_test`) before opening a pull request.
+6. **HIPAA overlay.** For `profile: hipaa`, keep Mailpit trap, crons disabled,
+   neutralize-on-refresh, backup retention ≥ 35 days, and guardrails above.
+
+## Preferred tool map
+
+| Goal | CLI | MCP |
+| --- | --- | --- |
+| Scaffold client repo | `erpforge init` | — |
+| Validate manifest | `erpforge validate` | — |
+| Refresh staging | `erpforge staging-refresh --dry-run` | `staging_refresh` |
+| Module tests | `erpforge test --json` | `erp_test` |
+| Logs | `erpforge logs` | `erp_logs` |
+| Staging shell | `erpforge shell --code '...'` | `erp_shell` |
+| Promote / rollback | `erpforge deploy` / `rollback` | `deploy_promote` / `deploy_rollback` |
+| HIPAA checklist | `erpforge hipaa-audit` | `hipaa_audit` |
+
+Compatibility note: the runtime targets Odoo Community 18/19/20. Project
+identity names (CLI, package, MCP server, rule filenames) intentionally avoid
+the trademarked product name.

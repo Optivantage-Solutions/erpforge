@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0
+# AWS dedicated-host stack: Caddy → Community runtime → managed RDS (no local Postgres).
+# Used by runtime/scripts/bootstrap-host.sh on /opt/erpforge.
+#
+# Credentials and odoo.conf are written by bootstrap-host.sh from Secrets Manager.
+# Set IMAGE_URI to pull a pre-built image (ECR/GHCR); leave empty to build on-host.
+
+name: erpforge
+
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN is required}
+      ERP_DOMAIN: ${ERP_DOMAIN:?ERP_DOMAIN is required}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      erp:
+        condition: service_healthy
+    networks:
+      - frontend
+
+  erp:
+    # Prefer IMAGE_URI when set (registry deploy); otherwise build/tag locally.
+    image: ${IMAGE_URI:-erpforge-community:${ODOO_VERSION:-20.0}}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ODOO_VERSION: ${ODOO_VERSION:-20.0}
+        ODOO_SOURCE_REF: ${ODOO_SOURCE_REF:-}
+    restart: unless-stopped
+    expose:
+      - "8069"
+      - "8072"
+    environment:
+      HOST: ${DB_HOST:?DB_HOST is required}
+      PORT: ${DB_PORT:-5432}
+      USER: ${DB_USER:-erp_admin}
+      PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+      POSTGRES_DB: ${DB_NAME:-erp}
+    volumes:
+      - ${FILESTORE_PATH:-/opt/erpforge/filestore}:/var/lib/erp/filestore
+      - ${LOG_PATH:-/var/log/erpforge}:/var/log/erp
+      - ${ODOO_CONF_PATH:-/opt/erpforge/odoo.conf}:/etc/erp/odoo.conf:ro
+      - ${ADDONS_PATH_HOST:-/opt/erpforge/addons}:/mnt/extra-addons:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8069/web/login >/dev/null || exit 1",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 10
+      start_period: 120s
+    networks:
+      - frontend
+      - backend
+    # Managed RDS lives outside Compose — no local db service.
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  frontend:
+  backend:

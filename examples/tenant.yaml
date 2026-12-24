@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# Sample tenant blueprint for ErpForge (Phase 3 schema).
+# Compatible with Odoo Community 18/19/20 — declarative intent consumed by
+# reusable GitOps workflows and the erpforge CLI / MCP control plane.
+
+apiVersion: optivantage.erp/v1alpha1
+kind: Tenant
+
+metadata:
+  name: acme-clinic
+  environment: production
+
+spec:
+  # dedicated = one client / one database / one app host
+  # shared-host = multiple DBs on one host (Phase 4)
+  mode: dedicated
+
+  # standard = lean encrypted stack
+  # hipaa = enables hipaa-overlay (KMS CMK, CloudTrail, extended retention)
+  profile: hipaa
+
+  # Community edition major line used by the ARM64 Docker build arg
+  odoo_version: "18.0"
+
+  domain: erp.acme-clinic.example.com
+
+  compute:
+    instance_type: t4g.medium
+    root_volume_gb: 30
+    filestore_volume_gb: 100
+    # Public subnet + strict SG (80/443 only); access via SSM Session Manager
+    enable_ssm: true
+
+  database:
+    instance_class: db.t4g.small
+    engine_version: "16"
+    allocated_storage_gb: 50
+    multi_az: false
+    backup_retention_days: 35
+    deletion_protection: true
+    force_ssl: true
+
+  storage:
+    backup_bucket_prefix: acme-clinic-erp-backups
+    lifecycle_noncurrent_days: 90
+
+  staging:
+    enabled: true
+    # PHI neutralization — SQL scrub + filestore attachment scrub
+    neutralize_on_refresh: true
+    scrub_filestore: true
+    mail_capture: mailpit
+    disable_crons: true
+    # Staging resources are tagged for automatic teardown
+    auto_destroy_after_days: 7
+    neutralize:
+      # Extensible PHI scrub hooks for healthcare / vertical modules
+      extra_rules:
+        - table: patient_patient
+          column: ssn
+          strategy: "null"
+        - table: patient_patient
+          column: name
+          strategy: tokenize
+        - table: patient_patient
+          column: phone
+          strategy: hash_phone
+
+  agent_guardrails:
+    # Hard defaults enforced by erpforge CLI + MCP (not prompt-only)
+    allow_prod_write: false
+    allow_prod_phi_read: false
+    allow_staging_shell: true
+    # GitHub OIDC deploy role scoped to this repo/branch (no static AWS keys)
+    github_oidc:
+      enabled: true
+      repository: Optivantage-Solutions/erpforge
+      allowed_refs:
+        - refs/heads/main
+        - refs/heads/release/*
+    # Agent may plan freely; apply requires human approval
+    require_human_approval_for_apply: true
+    allowed_actions:
+      - plan
+      - validate
+      - neutralize-dry-run
+    denied_actions:
+      - destroy
+      - disable-deletion-protection
