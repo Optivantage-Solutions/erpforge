@@ -107,6 +107,10 @@ sudo /opt/erpforge/scripts/bootstrap-host.sh \
 
 Addons mount at `/mnt/extra-addons` inside the container.
 
+For an existing database, follow [Releasing and upgrading modules](module-releases.md):
+copy only the modules upgraded in that step, and run its pre-upgrade check before
+starting Odoo or running the upgrade.
+
 ## 6. Registry-based redeploy (optional)
 
 ```bash

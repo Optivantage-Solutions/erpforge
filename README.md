@@ -226,6 +226,7 @@ host mutations go through **SSM SendCommand**.
 | [`docs/architecture.md`](docs/architecture.md) | Reference architecture |
 | [`docs/hipaa-compliance-map.md`](docs/hipaa-compliance-map.md) | HIPAA control mapping |
 | [`docs/migration-from-odoosh.md`](docs/migration-from-odoosh.md) | Migrate Community DB + filestore |
+| [`docs/module-releases.md`](docs/module-releases.md) | Module upgrade order and pre-upgrade check |
 | [`docs/release-checklist.md`](docs/release-checklist.md) | Release checklist (public beta `v0.1.0-beta` → `v1.0.0`) |
 | [`docs/cursor-mcp.md`](docs/cursor-mcp.md) | Cursor MCP setup |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | How to contribute |

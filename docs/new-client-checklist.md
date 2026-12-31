@@ -169,6 +169,16 @@ scripts/client-standard/host_audit.sh --domain <domain> --database <database> \
 - [ ] Every host and public check passes: config, Caddy block, daily backup, HTTPS, redirect, database manager blocked, Microsoft-only login page, websocket upgrade returns 101, Caddy websocket routing matches workers, runtime workers agree with odoo.conf.
 - [ ] Administrator can sign in with Microsoft (owner or client confirms).
 
+## Upgrading a client
+
+- [ ] Before every module upgrade, follow [Releasing and upgrading modules](module-releases.md) and run its pre-upgrade check.
+- [ ] Upgrade module by module in order. Put each module's new code on disk only for its own upgrade step, or upgrade every module whose code changed in one `-u` run.
+
+On December 30, 2026, an upgrade failed because `erpforge_entra_sso` 1.6.2 code
+was on disk before the `homecare_*` modules were upgraded. The shared registry
+load read the new SSO code and failed because the `entra_home_greeting` column
+did not exist yet.
+
 ## Drift
 
 Run the same audit on every client on a schedule or after each upgrade. Record

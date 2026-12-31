@@ -11,6 +11,7 @@ template. Keep real configs outside the repository.
 | `odoo_seed.py` | Seed logic. Dry run by default, read-only. Fills only empty values, never overwrites, never sends mail. |
 | `odoo_audit.py` | Read-only database audit, one PASS/FAIL line per check. |
 | `host_audit.sh` | Read-only host and public checks: `odoo.conf`, Caddy block, daily backup, HTTPS, redirect, database manager, websocket upgrade and routing, runtime worker count, login page. |
+| `check_upgrade_order.py` | Read-only pre-upgrade check: every changed module on disk must be part of the current upgrade. See [module releases](../../docs/module-releases.md). |
 | `client_config.py` | Config loader. Rejects secret-looking keys and embeds logo and photo files. |
 
 Requires Python 3 with PyYAML on the machine that builds the script. The
