@@ -207,3 +207,173 @@ def test_rejects_invalid_workers(tmp_path: Path, workers: object) -> None:
     )
     with pytest.raises(SharedTenantError, match="workers"):
         load_host_manifest(manifest)
+
+
+def _shared_root(tmp_path: Path) -> Path:
+    root = tmp_path / "host"
+    (root / "templates").mkdir(parents=True)
+    for name in ("tenant.compose.yml", "caddy.snippet.caddy", "init-tenant.sql"):
+        (root / "templates" / name).write_text(
+            (TEMPLATES / name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    return root
+
+
+def _cli(root: Path, manifest: Path, command: str, dry_run: bool) -> int:
+    from shared_tenant.cli import main
+
+    args = ["--root", str(root), "--manifest", str(manifest)]
+    if dry_run:
+        args.append("--dry-run")
+    args.append(command)
+    if command == "add" or command == "remove":
+        args.extend(["--tenant", "demo-beta"])
+    return main(args)
+
+
+def _snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
+def _legacy_tenant(root: Path, conf: str | None, command: list[str] | None) -> None:
+    directory = root / "tenants" / "demo-alpha"
+    directory.mkdir(parents=True)
+    service: dict = {"image": "example.com/erp:test"}
+    if command is not None:
+        service["command"] = command
+    (directory / "docker-compose.yml").write_text(
+        yaml.safe_dump({"services": {"erp-demo-alpha": service}}), encoding="utf-8"
+    )
+    if conf is not None:
+        (directory / "odoo.conf").write_text("[options]\n" + conf, encoding="utf-8")
+
+
+def _two_tenant_manifest(tmp_path: Path, settings: dict) -> Path:
+    return _write_manifest(
+        tmp_path,
+        [
+            {"name": "demo-alpha", "domain": "alpha.example.com", **settings},
+            {"name": "demo-beta", "domain": "beta.example.com"},
+        ],
+    )
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("command", ["render", "add", "remove"])
+@pytest.mark.parametrize(
+    "conf, existing_command",
+    [
+        ("workers = 2\n", ["odoo", "--workers=2"]),
+        ("workers = 2\n", None),
+        (None, ["odoo", "--workers", "2"]),
+    ],
+)
+def test_cli_preserves_existing_workers(
+    tmp_path, monkeypatch, capsys, command, dry_run, conf, existing_command
+):
+
+    from shared_tenant import cli
+
+    root = _shared_root(tmp_path)
+    _legacy_tenant(root, conf, existing_command)
+    manifest = _two_tenant_manifest(tmp_path, {})
+    loaded = load_host_manifest(manifest)
+    assert loaded.tenants[0].workers is None
+
+    captured = []
+    original = cli.render_tenant_files
+
+    def capture(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        captured.append(plan)
+        return plan
+
+    monkeypatch.setattr(cli, "render_tenant_files", capture)
+    removed_plans = []
+    original_remove = cli.remove_tenant
+
+    def capture_remove(*args, **kwargs):
+        plan = original_remove(*args, **kwargs)
+        removed_plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(cli, "remove_tenant", capture_remove)
+    before = _snapshot(root)
+    assert _cli(root, manifest, command, dry_run) == 0
+    plan = (captured or removed_plans)[0]
+    compose = yaml.safe_load(plan.files["tenants/demo-alpha/docker-compose.yml"])
+    assert compose["services"]["erp-demo-alpha"]["command"] == ["odoo", "--workers=2"]
+    assert plan.files["Caddyfile.d/demo-alpha.caddy"].count("erp-demo-alpha:8072") == 2
+    if dry_run:
+        assert _snapshot(root) == before
+    else:
+        assert (root / "tenants/demo-alpha/docker-compose.yml").read_text() == plan.files[
+            "tenants/demo-alpha/docker-compose.yml"
+        ]
+    if command != "remove":
+        beta = yaml.safe_load(plan.files["tenants/demo-beta/docker-compose.yml"])
+        assert beta["services"]["erp-demo-beta"]["command"] == ["odoo", "--workers=0"]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("command", ["render", "add", "remove"])
+@pytest.mark.parametrize(
+    "conf, existing_command",
+    [
+        (None, None),
+        ("workers = invalid\n", None),
+        ("workers = 2\n", ["odoo", "--workers=0"]),
+    ],
+)
+def test_cli_fails_before_writing_when_existing_workers_unknown(
+    tmp_path, capsys, command, dry_run, conf, existing_command
+):
+    root = _shared_root(tmp_path)
+    _legacy_tenant(root, conf, existing_command)
+    manifest = _two_tenant_manifest(tmp_path, {})
+    before = _snapshot(root)
+    assert _cli(root, manifest, command, dry_run) == 1
+    error = capsys.readouterr().err
+    assert "demo-alpha" in error
+    assert "set an explicit workers value" in error
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("command", ["render", "add", "remove"])
+def test_cli_honors_explicit_zero(tmp_path, command):
+    root = _shared_root(tmp_path)
+    _legacy_tenant(root, "workers = 2\n", ["odoo", "--workers=2"])
+    manifest = _two_tenant_manifest(tmp_path, {"workers": 0})
+    assert _cli(root, manifest, command, False) == 0
+    compose = yaml.safe_load((root / "tenants/demo-alpha/docker-compose.yml").read_text())
+    assert compose["services"]["erp-demo-alpha"]["command"] == ["odoo", "--workers=0"]
+    assert "erp-demo-alpha:8072" not in (root / "Caddyfile.d/demo-alpha.caddy").read_text()
+
+
+def test_preserves_workers_from_mounted_configuration(tmp_path):
+    root = _shared_root(tmp_path)
+    _legacy_tenant(root, None, None)
+    directory = root / "tenants/demo-alpha"
+    (directory / "custom.conf").write_text("[options]\nworkers = 3\n", encoding="utf-8")
+    compose = yaml.safe_load((directory / "docker-compose.yml").read_text())
+    compose["services"]["erp-demo-alpha"]["volumes"] = [
+        "./custom.conf:/etc/erp/odoo.conf:ro"
+    ]
+    (directory / "docker-compose.yml").write_text(yaml.safe_dump(compose))
+    manifest = _write_manifest(tmp_path, [{"name": "demo-alpha", "domain": "alpha.example.com"}])
+    plan = render_tenant_files(load_host_manifest(manifest), templates_dir=root / "templates", root=root)
+    assert "workers=3" in plan.files["tenants/demo-alpha/docker-compose.yml"]
+
+
+def test_rerender_preserves_previously_rendered_workers(tmp_path):
+    root = _shared_root(tmp_path)
+    first = _write_manifest(
+        tmp_path, [{"name": "demo-alpha", "domain": "alpha.example.com", "workers": 2}]
+    )
+    assert _cli(root, first, "render", False) == 0
+    second = _write_manifest(tmp_path, [{"name": "demo-alpha", "domain": "alpha.example.com"}])
+    assert _cli(root, second, "render", False) == 0
+    assert "--workers=2" in (root / "tenants/demo-alpha/docker-compose.yml").read_text()

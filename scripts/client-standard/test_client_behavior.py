@@ -426,7 +426,7 @@ elif "-w" in args:
 
 
 class WebsocketRoutingAuditTests(unittest.TestCase):
-    def audit(self, conf_text, caddy_text):
+    def audit(self, conf_text, caddy_text, extra=None, setup=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             conf = tmp / "odoo.conf"
@@ -437,9 +437,12 @@ class WebsocketRoutingAuditTests(unittest.TestCase):
             curl.write_text("#!/usr/bin/env bash\nexit 7\n")
             curl.chmod(0o755)
             env = dict(os.environ, PATH=str(tmp) + os.pathsep + os.environ["PATH"])
+            arguments = ["--conf", str(conf)]
+            if setup is not None:
+                arguments = setup(tmp, arguments)
             out = subprocess.run(
                 ["bash", str(HERE / "host_audit.sh"), "--domain", "app.example.com",
-                 "--database", "example_prod", "--conf", str(conf), "--caddy", str(caddy)],
+                 "--database", "example_prod", *arguments, "--caddy", str(caddy), *(extra or [])],
                 capture_output=True, text=True, env=env, timeout=10,
             )
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -506,6 +509,91 @@ class WebsocketRoutingAuditTests(unittest.TestCase):
     def test_invalid_workers_fail(self):
         row = self.audit("workers = two\n", self.site(8069))["caddy.websocket_routing"]
         self.assertTrue(row.startswith("FAIL|invalid workers"), row)
+
+
+    def runtime_audit(self, conf, port, command=None, compose=None,
+                      env_workers="", caddy_workers=None, omit_conf=False, fail_docker=False):
+        def setup(tmp, arguments):
+            if compose is not None:
+                path = tmp / "docker-compose.yml"
+                path.write_text(json.dumps({"services": {"erp-demo": {"command": compose}}}))
+                arguments.append("--compose")
+                arguments.append(str(path))
+            if command is not None:
+                docker = tmp / "docker"
+                docker.write_text(
+                    "#!" + sys.executable + "\n"
+                    + "import json, os, sys\n"
+                    + "data = json.load(open(" + repr(str(tmp / "docker.json")) + "))\n"
+                    + "a = sys.argv[1:]\n"
+                    + "if data['fail']:\n    sys.exit(1)\n"
+                    + "if a[:2] == ['container', 'inspect']:\n"
+                    + "    fmt = a[3]\n"
+                    + "    if '.Config.Env' in fmt:\n"
+                    + "        if data['env'] != '': print(data['env'])\n"
+                    + "    elif fmt == '{{.Id}}': print('id')\n"
+                    + "    else:\n"
+                    + "        for arg in data['command']: print(arg)\n"
+                    + "elif a[0] == 'exec' and a[1] == 'caddy':\n"
+                    + "    value = 'ODOO_WORKERS=' + data['caddy'] + chr(0) + 'DB_PASSWORD=secret-test' + chr(0)\n"
+                    + "    sys.stdout.write(value)\n"
+                    + "elif a[0] == 'exec':\n"
+                    + "    sys.stdout.write(data['conf'])\n"
+                    + "else:\n    sys.exit(1)\n"
+                )
+                docker.chmod(0o755)
+                (tmp / "docker.json").write_text(json.dumps({
+                    "command": command, "env": env_workers,
+                    "caddy": "" if caddy_workers is None else str(caddy_workers),
+                    "conf": "[options]\n" + conf, "fail": fail_docker,
+                }))
+                if omit_conf:
+                    arguments = []
+                arguments.extend(["--container", "erp"])
+                if caddy_workers is not None:
+                    arguments.extend(["--caddy-container", "caddy"])
+            return arguments
+        return self.audit(conf, self.site(port), setup=setup)
+
+    def test_command_line_workers_override_absent_config(self):
+        for mode in ("command", "compose"):
+            with self.subTest(mode=mode):
+                kwargs = {mode: ["odoo", "--workers=2"]}
+                rows = self.runtime_audit("", 8072, **kwargs)
+                self.assertTrue(rows["runtime.workers"].startswith("PASS|"), rows)
+                self.assertTrue(rows["caddy.websocket_routing"].startswith("PASS|"), rows)
+
+    def test_runtime_disagreement_fails(self):
+        for kwargs in (
+            {"command": ["odoo", "--workers", "2"]},
+            {"compose": ["odoo", "--workers=2"]},
+            {"command": ["odoo"], "env_workers": "2"},
+        ):
+            with self.subTest(kwargs=kwargs):
+                rows = self.runtime_audit("workers = 0\n", 8069, **kwargs)
+                self.assertTrue(rows["runtime.workers"].startswith("FAIL|workers disagreement:"), rows)
+                self.assertTrue(rows["caddy.websocket_routing"].startswith("FAIL|"), rows)
+
+    def test_matching_runtime_and_container_config(self):
+        rows = self.runtime_audit(
+            "workers = 2\n", 8072, command=["odoo", "--workers=2"],
+            caddy_workers=2, omit_conf=True,
+        )
+        self.assertTrue(rows["runtime.workers"].startswith("PASS|"), rows)
+        self.assertTrue(rows["runtime.caddy_workers"].startswith("PASS|"), rows)
+        self.assertTrue(rows["caddy.websocket_routing"].startswith("PASS|"), rows)
+        self.assertNotIn("secret-test", str(rows))
+
+    def test_stale_caddy_workers_fail(self):
+        rows = self.runtime_audit(
+            "workers = 2\n", 8072, command=["odoo"], caddy_workers=0
+        )
+        self.assertTrue(rows["runtime.caddy_workers"].startswith("FAIL|"), rows)
+
+    def test_unavailable_runtime_fails(self):
+        rows = self.runtime_audit("", 8069, command=["odoo"], fail_docker=True)
+        self.assertTrue(rows["runtime.workers"].startswith("FAIL|"), rows)
+        self.assertTrue(rows["caddy.websocket_routing"].startswith("FAIL|"), rows)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import re
 import secrets
+import shlex
 import string
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,7 @@ class TenantSpec:
     db_name: str | None = None
     db_user: str | None = None
     db_password: str | None = None
-    workers: int = 0
+    workers: int | None = None
 
     def resolved(self) -> TenantSpec:
         db_name = self.db_name or f"erp_{_ident(self.name)}"
@@ -111,9 +112,8 @@ def load_host_manifest(path: Path) -> HostManifest:
         if not domain:
             raise SharedTenantError(f"tenant {name} requires domain")
         workers = item.get("workers")
-        if workers is None:
-            workers = 0
-        _check_workers(name, workers)
+        if workers is not None:
+            _check_workers(name, workers)
         tenants.append(
             TenantSpec(
                 name=name,
@@ -168,6 +168,209 @@ def default_shared_host_root(start: Path | None = None) -> Path:
     raise SharedTenantError("could not locate runtime/docker/shared-host")
 
 
+def _worker_number(value: Any) -> int:
+    if isinstance(value, bool):
+        raise TypeError("invalid workers")
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ValueError("invalid workers")
+    return int(text)
+
+
+def _resolve_workers(tenant: TenantSpec, root: Path) -> int:
+    """Resolve workers before any files are written."""
+    if tenant.workers is not None:
+        _check_workers(tenant.name, tenant.workers)
+        return tenant.workers
+
+    name = tenant.name
+    directory = root / "tenants" / name
+    existing_paths = [
+        directory,
+        root / "Caddyfile.d" / f"{name}.caddy",
+        root / "initdb" / f"{name}.sql",
+    ]
+    if not any(path.exists() or path.is_symlink() for path in existing_paths):
+        return 0
+
+    values: dict[str, int] = {}
+
+    def fail(reason: str) -> SharedTenantError:
+        return SharedTenantError(
+            f"tenant {name}: cannot determine existing workers ({reason}); "
+            "set an explicit workers value in the manifest"
+        )
+
+    try:
+        configs: list[Path] = []
+        default_conf = directory / "odoo.conf"
+        if default_conf.exists() or default_conf.is_symlink():
+            configs.append(default_conf)
+
+        compose_path = directory / "docker-compose.yml"
+        if compose_path.exists() or compose_path.is_symlink():
+            data = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("services"), dict):
+                raise fail("invalid existing docker-compose.yml")
+            service = data["services"].get(f"erp-{name}")
+            if not isinstance(service, dict):
+                raise fail("Odoo service missing from existing docker-compose.yml")
+
+            command_values: list[int] = []
+            for field_name in ("entrypoint", "command"):
+                command = service.get(field_name)
+                if command is None:
+                    continue
+                if isinstance(command, str):
+                    args = shlex.split(command)
+                elif isinstance(command, list):
+                    args = [str(arg) for arg in command]
+                else:
+                    raise fail(f"invalid {field_name}")
+                for i, arg in enumerate(args):
+                    if arg.startswith("--workers="):
+                        command_values.append(_worker_number(arg.split("=", 1)[1]))
+                    elif arg == "--workers":
+                        if i + 1 >= len(args):
+                            raise fail("--workers has no value")
+                        command_values.append(_worker_number(args[i + 1]))
+                    if arg.startswith("--config="):
+                        config_name = arg.split("=", 1)[1]
+                    elif arg in ("-c", "--config"):
+                        if i + 1 >= len(args):
+                            raise fail("configuration option has no value")
+                        config_name = args[i + 1]
+                    else:
+                        continue
+                    mounted = False
+                    for volume in service.get("volumes") or []:
+                        if isinstance(volume, str):
+                            parts = volume.split(":")
+                            target = parts[1] if len(parts) >= 2 else ""
+                        elif isinstance(volume, dict):
+                            target = str(volume.get("target") or "")
+                        else:
+                            target = ""
+                        if target == config_name:
+                            mounted = True
+                    if not mounted:
+                        raise fail("custom configuration is not mounted")
+
+            if len(set(command_values)) > 1:
+                raise fail("conflicting command-line values")
+            if command_values:
+                values["docker-compose.yml command"] = command_values[-1]
+
+            env = service.get("environment") or {}
+            if isinstance(env, list):
+                env = dict(
+                    (str(entry).split("=", 1) + [""])[:2]
+                    for entry in env
+                )
+            if not isinstance(env, dict):
+                raise fail("invalid environment")
+            if env.get("ODOO_WORKERS") not in (None, ""):
+                values["docker-compose.yml ODOO_WORKERS"] = _worker_number(env["ODOO_WORKERS"])
+
+            for volume in service.get("volumes") or []:
+                if isinstance(volume, str):
+                    parts = volume.split(":")
+                    source = parts[0]
+                    target = parts[1] if len(parts) >= 2 else ""
+                elif isinstance(volume, dict):
+                    source = str(volume.get("source") or "")
+                    target = str(volume.get("target") or "")
+                else:
+                    raise fail("invalid volume")
+                if target.endswith("/odoo.conf") or target == "/etc/erp/odoo.conf":
+                    if not source or "$" in source:
+                        raise fail("mounted odoo.conf path cannot be resolved")
+                    mounted_path = Path(source)
+                    if not mounted_path.is_absolute():
+                        if not source.startswith(("./", "../")):
+                            raise fail("mounted odoo.conf is not a readable host path")
+                        mounted_path = directory / mounted_path
+                    if mounted_path not in configs:
+                        configs.append(mounted_path)
+
+        config_defaults = False
+        for config in configs:
+            found = False
+            section = "options"
+            for line in config.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    section = stripped[1:-1].strip()
+                    continue
+                match = re.match(r"workers\s*[=:]\s*(.*)$", stripped)
+                if section == "options" and match:
+                    found = True
+                    value = match.group(1).strip()
+                    if value:
+                        key = str(config.relative_to(root)) if config.is_relative_to(root) else str(config)
+                        number = _worker_number(value)
+                        if key in values and values[key] != number:
+                            raise fail("conflicting workers in odoo.conf")
+                        values[key] = number
+            if not found:
+                config_defaults = True
+
+        env_path = directory / "tenant.env"
+        if env_path.exists() or env_path.is_symlink():
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("WORKERS="):
+                    values["tenant.env"] = _worker_number(line.split("=", 1)[1])
+
+        if len(set(values.values())) > 1:
+            detail = ", ".join(f"{source}={value}" for source, value in values.items())
+            raise fail(f"conflicting values: {detail}")
+        if values:
+            return next(iter(values.values()))
+        if config_defaults:
+            # An existing readable Odoo configuration without workers uses Odoo's default.
+            return 0
+        raise fail("no existing worker count recorded")
+    except SharedTenantError:
+        raise
+    except (OSError, UnicodeError, ValueError, TypeError, yaml.YAMLError):
+        # Do not expose parser contents: configuration files can contain secrets.
+        raise fail("existing tenant files are unreadable or invalid") from None
+
+
+
+def _config_with_workers(content: str, workers: int) -> str:
+    lines = content.splitlines(keepends=True)
+    result: list[str] = []
+    section = "options"
+    written = False
+
+    def add_line() -> None:
+        nonlocal written
+        if result and not result[-1].endswith("\n"):
+            result[-1] += "\n"
+        result.append(f"workers = {workers}\n")
+        written = True
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if section == "options" and not written:
+                add_line()
+            section = stripped[1:-1].strip()
+        elif section == "options" and re.match(r"workers\s*[=:]", stripped):
+            if not written:
+                add_line()
+            continue
+        result.append(line)
+    if not written:
+        if not any(line.strip() == "[options]" for line in lines):
+            if result and not result[-1].endswith("\n"):
+                result[-1] += "\n"
+            result.append("[options]\n")
+        add_line()
+    return "".join(result)
+
+
 def _tenant_mapping(
     tenant: TenantSpec,
     *,
@@ -175,6 +378,10 @@ def _tenant_mapping(
 ) -> dict[str, str]:
     t = tenant.resolved()
     assert t.db_name and t.db_user and t.db_password
+    if t.workers is None:
+        raise SharedTenantError(
+            f"tenant {t.name}: workers not resolved; set an explicit workers value or render with a host root"
+        )
     _check_workers(t.name, t.workers)
     if host.database_mode == "local":
         db_host = f"db-{t.name}"
@@ -203,7 +410,9 @@ def render_tenant_files(
     *,
     templates_dir: Path,
     tenant_filter: str | None = None,
+    root: Path | None = None,
 ) -> RenderPlan:
+    host_root = root if root is not None else templates_dir.parent
     compose_tmpl = (templates_dir / "tenant.compose.yml").read_text(encoding="utf-8")
     caddy_tmpl = (templates_dir / "caddy.snippet.caddy").read_text(encoding="utf-8")
     sql_tmpl = (templates_dir / "init-tenant.sql").read_text(encoding="utf-8")
@@ -216,12 +425,61 @@ def render_tenant_files(
         raise SharedTenantError(f"tenant not found in manifest: {tenant_filter}")
 
     targets = selected if tenant_filter else host.tenants
-    for tenant in targets:
+    # Resolve every tenant in the plan before persisting anything.
+    resolved_targets = [
+        replace(tenant, workers=_resolve_workers(tenant, host_root)) for tenant in targets
+    ]
+    for tenant in resolved_targets:
         mapping = _tenant_mapping(tenant, host=host)
         name = mapping["TENANT"]
-        plan.files[f"tenants/{name}/docker-compose.yml"] = _substitute(
-            compose_tmpl, mapping
-        )
+        rendered_compose = _substitute(compose_tmpl, mapping)
+        # Keep an existing host-side tenant configuration consistent with the
+        # resolved worker count and retain its mount.
+        existing_conf = host_root / "tenants" / name / "odoo.conf"
+        if existing_conf.exists():
+            try:
+                content = existing_conf.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                raise SharedTenantError(
+                    f"tenant {name}: cannot read existing odoo.conf"
+                ) from None
+            assert tenant.workers is not None
+            plan.files[f"tenants/{name}/odoo.conf"] = _config_with_workers(
+                content, tenant.workers
+            )
+            existing_compose = host_root / "tenants" / name / "docker-compose.yml"
+            if existing_compose.exists():
+                try:
+                    previous = yaml.safe_load(existing_compose.read_text(encoding="utf-8"))
+                    volumes = (
+                        previous.get("services", {}).get(f"erp-{name}", {}).get("volumes", [])
+                        if isinstance(previous, dict) else []
+                    )
+                except (OSError, UnicodeError, AttributeError, yaml.YAMLError):
+                    raise SharedTenantError(
+                        f"tenant {name}: cannot read existing docker-compose.yml"
+                    ) from None
+                mounts = []
+                for volume in volumes or []:
+                    if isinstance(volume, str):
+                        parts = volume.split(":")
+                        source = parts[0]
+                        target = parts[1] if len(parts) > 1 else ""
+                    elif isinstance(volume, dict):
+                        source = str(volume.get("source") or "")
+                        target = str(volume.get("target") or "")
+                    else:
+                        continue
+                    source_path = Path(source)
+                    if not source_path.is_absolute():
+                        source_path = existing_conf.parent / source_path
+                    if target.endswith("/odoo.conf") and source_path.resolve() == existing_conf.resolve():
+                        mounts.append(volume)
+                if mounts:
+                    data = yaml.safe_load(rendered_compose)
+                    data["services"][f"erp-{name}"]["volumes"].extend(mounts)
+                    rendered_compose = yaml.safe_dump(data, sort_keys=False)
+        plan.files[f"tenants/{name}/docker-compose.yml"] = rendered_compose
         plan.files[f"Caddyfile.d/{name}.caddy"] = _substitute(caddy_tmpl, mapping)
         plan.files[f"initdb/{name}.sql"] = _substitute(sql_tmpl, mapping)
         plan.files[f"tenants/{name}/tenant.env"] = (
@@ -298,9 +556,14 @@ def remove_tenant(
     if len(remaining) == len(host.tenants):
         raise SharedTenantError(f"tenant not in manifest: {tenant_name}")
     # Re-render remaining tenants + mark removed files
+    original = host.tenants
     host.tenants = remaining
     templates_dir = root / "templates"
-    plan = render_tenant_files(host, templates_dir=templates_dir)
+    try:
+        plan = render_tenant_files(host, templates_dir=templates_dir, root=root)
+    except SharedTenantError:
+        host.tenants = original
+        raise
     plan.removed = [
         f"tenants/{tenant_name}/docker-compose.yml",
         f"tenants/{tenant_name}/tenant.env",

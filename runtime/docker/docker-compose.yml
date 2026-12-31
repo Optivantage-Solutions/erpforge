@@ -13,11 +13,27 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    # Caddy reads only the worker count published by Odoo, never its secret configuration.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ ! -r /run/erpforge/workers ]; then
+          echo 'Missing Odoo worker count. Rebuild the ERP image with the current entrypoint.' >&2
+          exit 1
+        fi
+        ODOO_WORKERS=$$(cat /run/erpforge/workers)
+        case "$$ODOO_WORKERS" in
+          ''|*[!0-9]*) echo 'Invalid Odoo worker count' >&2; exit 1 ;;
+        esac
+        export ODOO_WORKERS
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    command: []
     environment:
       ERP_DOMAIN: ${ERP_DOMAIN:-localhost}
-      ODOO_WORKERS: ${ODOO_WORKERS:-0}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - erp_routing:/run/erpforge:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
@@ -38,7 +54,8 @@ services:
     # Multi-arch (linux/arm64 + linux/amd64) is produced via Dockerfile TARGETARCH
     # and `docker buildx build --platform linux/arm64,linux/amd64`.
     restart: unless-stopped
-    command: ["odoo", "--workers=${ODOO_WORKERS:-0}"]
+    entrypoint: ["/entrypoint.sh"]
+    command: ["odoo"]
     expose:
       - "8069"
       - "8072"
@@ -48,8 +65,12 @@ services:
       USER: ${DB_USER:-erp}
       PASSWORD: ${DB_PASSWORD:-erp}
       POSTGRES_DB: ${DB_NAME:-erp}
+      # Leave unset to use workers from odoo.conf.
+      ODOO_WORKERS: ${ODOO_WORKERS:-}
+      ERP_ROUTING_FILE: /run/erpforge/workers
     volumes:
       - filestore:/var/lib/erp/filestore
+      - erp_routing:/run/erpforge
       - erp_logs:/var/log/erp
       - ./addons/private:/opt/erp/custom/src/private:ro
       - ./addons/private:/mnt/extra-addons:ro
@@ -104,6 +125,7 @@ volumes:
   filestore:
   pgdata:
   erp_logs:
+  erp_routing:
   caddy_data:
   caddy_config:
 

@@ -6,20 +6,43 @@
 #
 #   host_audit.sh --domain app.example.com --database example_prod \
 #       [--conf /path/odoo.conf] [--caddy /path/site.caddy] [--backup-name example-client]
+#       [--container <Odoo container>] [--compose /path/docker-compose.yml]
+#       [--caddy-container <Caddy container>]
 set -uo pipefail
 
-DOMAIN="" DATABASE="" CONF="" CADDY="" BACKUP_NAME=""
+DOMAIN="" DATABASE="" CONF="" CADDY="" BACKUP_NAME="" CONTAINER="" COMPOSE="" CADDY_CONTAINER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
     --database) DATABASE="$2"; shift 2 ;;
     --conf) CONF="$2"; shift 2 ;;
     --caddy) CADDY="$2"; shift 2 ;;
+    --container) CONTAINER="$2"; shift 2 ;;
+    --compose) COMPOSE="$2"; shift 2 ;;
+    --caddy-container) CADDY_CONTAINER="$2"; shift 2 ;;
     --backup-name) BACKUP_NAME="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$DOMAIN" ] || { echo "--domain is required" >&2; exit 2; }
+
+# If no host configuration is supplied, copy only non-secret settings from the
+# Odoo container so the audit can check shared and single-host deployments.
+extracted_conf=""
+if [ -z "$CONF" ] && [ -n "$CONTAINER" ]; then
+  extracted_conf="$(mktemp)"
+  trap 'rm -f "$extracted_conf"; [ -z "${ws_pid:-}" ] || kill "$ws_pid" 2>/dev/null || true; [ -z "${ws_headers:-}" ] || rm -f "$ws_headers"' EXIT
+  if docker exec "$CONTAINER" sh -c '
+      file=/etc/erp/odoo.conf
+      [ -r "$file" ] || file=/etc/odoo/odoo.conf
+      [ -r "$file" ] || exit 1
+      awk "/^[[:space:]]*(db_name|dbfilter|list_db|proxy_mode|smtp_port|workers|http_port|gevent_port)[[:space:]]*=/ { print }" "$file"
+    ' > "$extracted_conf" 2>/dev/null; then
+    CONF="$extracted_conf"
+  else
+    printf 'CHECK|conf.readable|FAIL|cannot read Odoo configuration from container %s\n' "$CONTAINER"
+  fi
+fi
 
 report() { printf 'CHECK|%s|%s|%s\n' "$1" "$2" "$3"; }
 
@@ -69,15 +92,157 @@ else
   report caddy.readable INFO "Caddy site file not given or not readable; Caddy file checks skipped"
 fi
 
+# Read worker overrides without printing container environments.
+runtime_overrides=""
+runtime_error=""
+
+normalize_workers() {
+  local value="$1"
+  [[ "$value" =~ ^[0-9]+$ ]] || return 1
+  while [[ "$value" == 0?* ]]; do value="${value#0}"; done
+  printf '%s\n' "$value"
+}
+
+add_runtime_worker() {
+  local source="$1" raw="$2" line value
+  [ -n "$raw" ] || return 0
+  while IFS= read -r line; do
+    if value="$(normalize_workers "$line")"; then
+      runtime_overrides="$runtime_overrides$source=$value
+"
+    else
+      runtime_error="$runtime_error $source has an invalid or unresolved workers value;"
+    fi
+  done <<< "$raw"
+}
+
+if [ -n "$CONTAINER" ]; then
+  if container_cmd="$(docker container inspect --format '{{range .Config.Entrypoint}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null)"; then
+    container_workers="$(printf '%s\n' "$container_cmd" | awk '
+      waiting { print; waiting=0; next }
+      /^--workers=/ { sub(/^--workers=/, ""); if ($0 == "") print "invalid"; else print; next }
+      $0 == "--workers" { waiting=1; next }
+      END { if (waiting) print "invalid" }')"
+    add_runtime_worker container.command "$container_workers"
+    container_env="$(docker container inspect --format '{{range .Config.Env}}{{if ge (len .) 13}}{{if eq (slice . 0 13) "ODOO_WORKERS="}}{{println (slice . 13)}}{{end}}{{end}}{{end}}' "$CONTAINER" 2>/dev/null)" || runtime_error="$runtime_error cannot inspect container environment;"
+    add_runtime_worker container.ODOO_WORKERS "$container_env"
+  else
+    runtime_error="$runtime_error cannot inspect container $CONTAINER;"
+  fi
+fi
+
+if [ -n "$COMPOSE" ]; then
+  if [ -r "$COMPOSE" ] && command -v python3 >/dev/null 2>&1; then
+    if compose_workers="$(python3 - "$COMPOSE" 2>/dev/null <<'PY'
+import shlex
+import sys
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    data = yaml.safe_load(f)
+services = data.get("services", {})
+selected = [value for name, value in services.items()
+            if name == "erp" or name.startswith("erp-")]
+if len(selected) != 1:
+    sys.exit(1)
+service = selected[0] or {}
+for key in ("entrypoint", "command"):
+    args = service.get(key) or []
+    if isinstance(args, str):
+        args = shlex.split(args)
+    for i, arg in enumerate(args):
+        arg = str(arg)
+        if arg.startswith("--workers="):
+            print(arg.split("=", 1)[1] or "invalid")
+        elif arg == "--workers":
+            print(args[i + 1] if i + 1 < len(args) else "invalid")
+env = service.get("environment") or {}
+if isinstance(env, list):
+    env = dict((str(x).split("=", 1) + [""])[:2] for x in env)
+if env.get("ODOO_WORKERS") not in (None, ""):
+    print(env["ODOO_WORKERS"])
+PY
+    )"; then
+      add_runtime_worker compose "$compose_workers"
+    else
+      runtime_error="$runtime_error cannot read one Odoo service from Compose file;"
+    fi
+  else
+    runtime_error="$runtime_error Compose file is unreadable or python3 is unavailable;"
+  fi
+fi
+
 routing_hint=""
 if [ -n "$CONF" ] && [ -r "$CONF" ]; then
-  ws_workers="$(conf_value "$CONF" workers | tr -d '\r')"
+  conf_workers="$(conf_value "$CONF" workers | tr -d '\r')"
+  ws_workers="$conf_workers"
   ws_described="workers=$ws_workers"
-  if [ -z "$ws_workers" ]; then
+  runtime_value=""
+  runtime_conflict=0
+  while IFS='=' read -r runtime_source runtime_count; do
+    [ -n "$runtime_source" ] || continue
+    if [ -z "$runtime_value" ]; then runtime_value="$runtime_count"
+    elif [ "$runtime_value" != "$runtime_count" ]; then runtime_conflict=1
+    fi
+  done <<< "$runtime_overrides"
+
+  if [ -n "$runtime_value" ]; then
+    ws_workers="$runtime_value"
+    ws_described="effective workers=$runtime_value"
+  elif [ -z "$ws_workers" ]; then
     ws_workers=0
     ws_described="workers unset (default 0)"
   fi
-  if [[ "$ws_workers" =~ ^[0-9]+$ ]]; then
+
+  conf_normalized="$conf_workers"
+  if [ -n "$conf_workers" ]; then
+    conf_normalized="$(normalize_workers "$conf_workers" || printf 'invalid')"
+  fi
+  runtime_details="$(printf '%s' "$runtime_overrides" | tr '\n' ' ')"
+  conf_display="$conf_workers"
+  [ -n "$conf_display" ] || conf_display="unset"
+
+  if [ -n "$runtime_error" ]; then
+    report runtime.workers FAIL "cannot determine runtime workers:$runtime_error inspect the Odoo container and resolve any Compose substitution"
+  elif [ "$runtime_conflict" -ne 0 ] || { [ -n "$runtime_value" ] && [ -n "$conf_workers" ] && [ "$conf_normalized" != "$runtime_value" ]; }; then
+    report runtime.workers FAIL "workers disagreement: odoo.conf=$conf_display; $runtime_details; make odoo.conf and the container use the same worker count, recreate the containers, and recheck Caddy"
+  elif [ -n "$CONTAINER$COMPOSE" ]; then
+    report runtime.workers PASS "workers=$ws_workers; ${runtime_details:-no container override}"
+  else
+    report runtime.workers WARN "only odoo.conf checked; pass --container <Odoo container> or --compose <docker-compose.yml> to verify command-line workers"
+  fi
+
+  if [ -n "$CADDY_CONTAINER" ]; then
+    caddy_workers=""
+    # Single-host Caddy sets ODOO_WORKERS in its own process at startup.
+    if caddy_workers="$(docker exec "$CADDY_CONTAINER" cat /proc/1/environ 2>/dev/null | tr '\000' '\n' | awk -F= '$1 == "ODOO_WORKERS" { print $2; found=1 } END { if (!found) print "__unset__" }')" &&
+       docker container inspect --format '{{.Id}}' "$CADDY_CONTAINER" >/dev/null 2>&1; then
+      :
+    else
+      caddy_workers=""
+    fi
+    if [ "$caddy_workers" = "__unset__" ] && [ -n "$CADDY" ] && [ -r "$CADDY" ] && grep -q 'ODOO_WORKERS' "$CADDY"; then
+      caddy_workers=0
+    fi
+    if [ -z "$caddy_workers" ]; then
+      report runtime.caddy_workers FAIL "cannot read Caddy worker setting from container $CADDY_CONTAINER"
+    elif [ "$caddy_workers" != "__unset__" ]; then
+      caddy_normalized="$(normalize_workers "$caddy_workers" || printf 'invalid')"
+      effective_normalized="$(normalize_workers "$ws_workers" || printf 'invalid')"
+      if [ "$caddy_normalized" != "$effective_normalized" ]; then
+        report runtime.caddy_workers FAIL "Caddy workers=$caddy_normalized, Odoo workers=$ws_workers; recreate Caddy so it uses Odoo's effective worker count"
+      else
+        report runtime.caddy_workers PASS "Caddy workers=$caddy_normalized matches Odoo"
+      fi
+    fi
+  fi
+
+  runtime_skip=0
+  if [ -n "$runtime_error" ]; then
+    report caddy.websocket_routing FAIL "runtime workers could not be determined; check runtime.workers"
+    runtime_skip=1
+  fi
+  if [ "$runtime_skip" -eq 0 ] && [[ "$ws_workers" =~ ^[0-9]+$ ]]; then
     while [[ "$ws_workers" == 0?* ]]; do ws_workers="${ws_workers#0}"; done
     if [ "$ws_workers" != "0" ]; then
       ws_multi=1
@@ -226,7 +391,7 @@ END {
     else
       report caddy.websocket_routing INFO "Caddy site file not given or not readable; websocket routing check skipped"
     fi
-  else
+  elif [ "$runtime_skip" -eq 0 ]; then
     report caddy.websocket_routing FAIL "invalid workers value in odoo.conf; set workers to a non-negative integer"
   fi
 else
@@ -276,6 +441,7 @@ cleanup_websocket() {
     ws_pid=""
   fi
   rm -f "$ws_headers"
+  if [ -n "$extracted_conf" ]; then rm -f "$extracted_conf"; fi
 }
 trap cleanup_websocket EXIT
 trap 'exit 130' INT

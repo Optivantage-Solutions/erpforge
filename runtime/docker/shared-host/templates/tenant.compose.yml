@@ -19,6 +19,7 @@ services:
       - "8069"
       - "8072"
     environment:
+      ERP_SYNC_WORKERS: "1"
       HOST: {{DB_HOST}}
       USER: {{DB_USER}}
       PASSWORD: {{DB_PASSWORD}}

@@ -88,13 +88,82 @@ def test_bootstrap_rejects_invalid_workers(tmp_path, workers):
     assert not (erp / "odoo.conf").exists()
 
 
-def test_single_host_compose_uses_one_worker_setting():
+def run_entrypoint(tmp_path, conf_text, env_workers=None, command=None):
+    conf = tmp_path / "odoo.conf"
+    if conf_text is not None:
+        conf.write_text(conf_text)
+    routing = tmp_path / "workers"
+    output = tmp_path / "args"
+    fake = tmp_path / "fake-odoo"
+    fake.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$FAKE_ARGS"\n')
+    fake.chmod(0o755)
+    # Run a copy with isolated data directories.
+    script = tmp_path / "entrypoint.sh"
+    source = (ROOT / "runtime/docker/entrypoint.sh").read_text()
+    script.write_text(source.replace(
+        "mkdir -p /var/lib/erp/filestore /var/log/erp /mnt/extra-addons", ":"
+    ))
+    env = dict(os.environ, ODOO_RC=str(conf), ODOO_BIN=str(fake),
+               ERP_ROUTING_FILE=str(routing), FAKE_ARGS=str(output))
+    for key in ("HOST", "USER", "PASSWORD", "PORT", "POSTGRES_DB", "ODOO_WORKERS", "ERP_SYNC_WORKERS"):
+        env.pop(key, None)
+    if env_workers is not None:
+        env["ODOO_WORKERS"] = env_workers
+    result = subprocess.run(
+        ["bash", str(script), *(command or ["odoo"])],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    caddy_compose = yaml.safe_load((ROOT / "runtime/docker/docker-compose.yml").read_text())
+    caddy_script = caddy_compose["services"]["caddy"]["entrypoint"][2].replace("$$", "$")
+    bin_dir = tmp_path / "caddy-bin"
+    bin_dir.mkdir(exist_ok=True)
+    caddy = bin_dir / "caddy"
+    caddy.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$ODOO_WORKERS"\n')
+    caddy.chmod(0o755)
+    caddy_result = subprocess.run(
+        ["/bin/sh", "-ec", caddy_script.replace("/run/erpforge/workers", str(routing))],
+        env=dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"]),
+        capture_output=True, text=True, timeout=10,
+    )
+    return result, conf, output, caddy_result
+
+
+@pytest.mark.parametrize(
+    "initial, requested, expected",
+    [
+        ("[options]\nworkers = 2\nproxy_mode = True\n", None, "2"),
+        ("[options]\nproxy_mode = True\n", None, "0"),
+        ("[options]\nworkers = 2\n", "0", "0"),
+        ("[options]\nworkers = 0\n", "3", "3"),
+        ("[options]\nworkers = 2\n[other]\nkey = value\n", "4", "4"),
+    ],
+)
+def test_single_host_preserves_or_changes_workers_for_odoo_and_caddy(
+    tmp_path, initial, requested, expected
+):
+    result, conf, output, caddy = run_entrypoint(tmp_path, initial, requested)
+    assert result.returncode == 0, result.stderr
+    assert conf.read_text().count("workers =") == 1
+    assert f"workers = {expected}\n" in conf.read_text()
+    assert f"--workers={expected}\n" in output.read_text()
+    assert caddy.returncode == 0, caddy.stderr
+    assert caddy.stdout.strip() == expected
+
+
+def test_single_host_rejects_conflicting_worker_settings(tmp_path):
+    result, _, output, caddy = run_entrypoint(
+        tmp_path, "[options]\nworkers = 2\n", "0", ["odoo", "--workers=2"]
+    )
+    assert result.returncode != 0
+    assert not output.exists()
+    assert caddy.returncode != 0
+
+
+def test_single_host_compose_uses_existing_configuration():
     compose = yaml.safe_load((ROOT / "runtime/docker/docker-compose.yml").read_text())
-    setting = "${ODOO_WORKERS:-0}"
-    assert compose["services"]["caddy"]["environment"]["ODOO_WORKERS"] == setting
-    assert compose["services"]["erp"]["command"] == ["odoo", "--workers=" + setting]
-    caddy = (ROOT / "runtime/docker/Caddyfile").read_text()
-    for name in ("websocket", "longpolling"):
-        assert f"@{name}_gevent {{" in caddy
-        assert f"handle @{name}_gevent {{\n\t\treverse_proxy erp:8072" in caddy
-        assert f"handle /{name}* {{\n\t\treverse_proxy erp:8069" in caddy
+    erp = compose["services"]["erp"]
+    caddy = compose["services"]["caddy"]
+    assert erp["command"] == ["odoo"]
+    assert erp["environment"]["ODOO_WORKERS"] == "${ODOO_WORKERS:-}"
+    assert "erp_routing:/run/erpforge" in erp["volumes"]
+    assert "erp_routing:/run/erpforge:ro" in caddy["volumes"]

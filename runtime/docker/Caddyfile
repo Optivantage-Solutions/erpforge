@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Caddy auto-TLS reverse proxy for the single-host Community runtime.
 # Local compose and AWS bootstrap both export ERP_DOMAIN (see .env / bootstrap-host.sh).
-# Set ODOO_WORKERS once for both services; recreate the containers after changing it.
+# Single-host Compose passes Caddy the effective workers from Odoo at startup.
+# Recreate both services after changing the worker count.
 
 {$ERP_DOMAIN:localhost} {
 	encode gzip zstd
