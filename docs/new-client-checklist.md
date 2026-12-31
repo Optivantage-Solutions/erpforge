@@ -70,7 +70,7 @@ from that fallback.
 
 ## 6. Microsoft sign-in
 
-- [ ] `erpforge_entra_sso` installed at the standard version (`standard.entra_sso_version`) or newer.
+- [ ] `erpforge_entra_sso` installed at the standard version (`standard.entra_sso_version`, 20.0.1.5.1) or newer.
 - [ ] Microsoft app registration: single tenant; redirect `https://<domain>/auth_entra/callback`; scopes openid, profile, email; email claim in the ID token; assignment required, only approved users assigned.
 - [ ] Tenant ID and client ID stored in the database parameters; client secret copied from the secret store; expiry recorded in `erpforge_entra_sso.client_secret_expires` and in the secret store.
 - [ ] `erpforge_entra_sso.sso_only = true` and `erpforge_entra_sso.sso_only_strict = true`.
@@ -85,7 +85,7 @@ from that fallback.
 
 ## 8. Branded sign-in
 
-Needs the `erpforge_entra_sso` release that adds the sign-in branding fields.
+Needs `erpforge_entra_sso` **20.0.1.5.1** or newer, which includes the sign-in branding fields.
 
 - [ ] Display name (friendly name).
 - [ ] Logo: leave empty to use the company logo unless a separate sign-in logo is wanted.
@@ -111,14 +111,30 @@ never overwritten), FALLBACK (left empty so the sign-in page uses the company
 value), PENDING (field not installed yet) or NO_VALUE (nothing in the config).
 
 Only empty values are filled. These Odoo defaults count as empty: company name
-"My Company", the default logo, the default avatar, and timezone UTC.
+"My Company", the default logo, the default avatar (the image is compared with
+Odoo's generated initials avatar and placeholder images), and timezone UTC.
+Archived users are skipped entirely. If the plan contains any error, the seed
+aborts without writing or committing.
+
+The address is treated as one group. If an existing part of the address differs
+from the config, the whole existing address is left unchanged, so two addresses
+are not mixed. Odoo copies company address fields to the company's child
+contacts of type contact, including child contacts that already have an address.
+Check those child contacts before filling or replacing a company address.
+
+Three optional replacements are off by default and can each be enabled alone:
+`--replace legal_name`, `--replace address` (all address fields together) and
+`--replace logo`. Every dry run lists the old and new values of these optional
+replacements. Replacing the legal name does not change the sign-in display name.
+An enabled replacement still needs approval and a verified backup before it is
+applied to a live database.
 
 - [ ] Company name = legal name.
 - [ ] Company logo.
 - [ ] Address, phone, website, email (company record only).
 - [ ] Timezone America/New_York, currency USD, date format MM/DD/YYYY.
 - [ ] Sign-in display name and the other sign-in fields, once the branding release is installed.
-- [ ] Administrator photo, name and title.
+- [ ] Administrator photo, name and title (`admin_user.title`, stored in the user's contact field `res.partner.function`, shown as Job Position).
 - [ ] Apply only after the dry run is reviewed and, on a live database, after the owner's go-ahead and a verified backup: add `--apply --commit`. `--apply` without `--commit` rehearses the writes and rolls them back.
 
 ## 10. Verification

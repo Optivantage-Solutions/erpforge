@@ -63,7 +63,7 @@ DEFAULTS = {
     "company.timezone": "America/New_York",
     "company.currency": "USD",
     "company.date_format": "%m/%d/%Y",
-    "standard.entra_sso_version": "20.0.1.4.0",
+    "standard.entra_sso_version": "20.0.1.5.1",
 }
 
 HEX_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")

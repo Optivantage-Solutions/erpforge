@@ -39,9 +39,11 @@ def main(argv=None) -> int:
     parser.add_argument("--config", required=True, help="per-client YAML config (kept outside the repository)")
     parser.add_argument("--apply", action="store_true", help="seed: write the FILL items (default is a read-only dry run)")
     parser.add_argument("--commit", action="store_true", help="seed: with --apply, commit; otherwise the writes are rolled back")
+    parser.add_argument("--replace", action="append", choices=["legal_name", "address", "logo"], default=[],
+                        help="seed: optional replacement of an existing value; repeat for each item (off by default)")
     args = parser.parse_args(argv)
-    if args.command != "seed" and (args.apply or args.commit):
-        parser.error("--apply and --commit are only for seed")
+    if args.command != "seed" and (args.apply or args.commit or args.replace):
+        parser.error("--apply, --commit and --replace are only for seed")
     if args.commit and not args.apply:
         parser.error("--commit needs --apply")
     try:
@@ -53,7 +55,7 @@ def main(argv=None) -> int:
         assets = ", ".join("%s=%s" % (k, v["file"]) for k, v in sorted(config["_assets"].items())) or "none"
         print("CONFIG OK %s (images: %s)" % (config["_source"], assets))
         return 0
-    sys.stdout.write(build(args.command, config, {"apply": args.apply, "commit": args.commit}))
+    sys.stdout.write(build(args.command, config, {"apply": args.apply, "commit": args.commit, "replace": sorted(set(args.replace))}))
     return 0
 
 

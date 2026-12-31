@@ -91,3 +91,10 @@ scripts/client-standard/*-client.yaml
 scripts/client-standard/*-client.yml
 scripts/client-standard/*.local.yaml
 !scripts/client-standard/example-client.yaml
+**/*client*.yaml
+**/*client*.yml
+**/*client*.json
+**/configs/
+**/clients/
+**/scripts/client-standard/*.local.yml
+!scripts/client-standard/example-client.yaml

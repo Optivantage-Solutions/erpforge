@@ -102,13 +102,15 @@ for path in /web/database /web/database/manager /web/database/selector; do
 done
 
 page="$(curl -s --max-time 20 "https://$DOMAIN/web/login" || true)"
-if printf '%s' "$page" | grep -qi 'Sign in with Microsoft'; then
-  report public.login_microsoft PASS "login page offers Microsoft sign-in"
+if printf '%s' "$page" | tr '\n' ' ' | grep -Eiq "<a[[:space:]][^>]*href[[:space:]]*=[[:space:]]*[\"']([^\"']*)/auth_entra/login([?/#][^\"']*)?[\"']"; then
+  report public.login_microsoft PASS "login page links to /auth_entra/login"
+elif printf '%s' "$page" | grep -Eiq 'Sign in with Microsoft|Employee Sign In'; then
+  report public.login_microsoft PASS "login page offers Microsoft sign-in (older page text)"
 else
   report public.login_microsoft FAIL "login page has no Microsoft sign-in"
 fi
 if printf '%s' "$page" | grep -qi 'type="password"'; then
-  report public.login_password_form WARN "login page contains a password field"
+  report public.login_password_form FAIL "login page contains a password field"
 else
   report public.login_password_form PASS "no password field on the login page"
 fi

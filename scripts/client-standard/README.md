@@ -31,5 +31,12 @@ python3 client_standard.py seed --config /private/example-client.yaml --apply --
 python3 client_standard.py audit --config /private/example-client.yaml > /tmp/audit.py
 ~~~
 
-Seed actions: FILL, OK, SKIP, FALLBACK, PENDING, NO_VALUE, MISSING, ERROR, N/A.
+Optional replacements, each off by default and enabled separately:
+`--replace legal_name`, `--replace address`, `--replace logo`.
+
+```bash
+python3 -m unittest discover -s scripts/client-standard -p "test_*.py"
+```
+
+Seed actions: FILL, REPLACE, OK, SKIP, FALLBACK, PENDING, NO_VALUE, MISSING, ERROR, N/A.
 Audit results: PASS, FAIL, WARN, PENDING, INFO.

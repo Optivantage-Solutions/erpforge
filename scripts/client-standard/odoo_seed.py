@@ -9,7 +9,9 @@ and the transaction is rolled back.
 
 Apply mode (OPTIONS["apply"]) writes only the FILL items, never overwrites an
 existing value, never sends mail, and commits only when OPTIONS["commit"] is
-true. Apply mode is for a new or approved database; live seeding needs the
+true. OPTIONS["replace"] can enable individual optional replacements
+(legal_name, address, logo); all are off by default. Any plan error aborts
+before writing. Apply mode is for a new or approved database; live seeding needs the
 owner's go-ahead and a verified backup first.
 """
 
@@ -131,6 +133,88 @@ def stored_image(model, res_id, field):
     return (row[0], row[1]) if row else (0, "")
 
 
+def avatar_bytes(value):
+    if not value:
+        return b""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    content = getattr(value, "content", None)
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        return bytes(content)
+    raise ValueError("unsupported binary value")
+
+
+def is_default_avatar(person):
+    """True only when the stored image is missing or equals an Odoo default avatar."""
+    cr.execute(
+        "SELECT id, COALESCE(checksum, '') FROM ir_attachment "
+        "WHERE res_model = 'res.partner' AND res_id = %s AND res_field = 'image_1920' "
+        "ORDER BY id DESC LIMIT 1",
+        (person.id,),
+    )
+    row = cr.fetchone()
+    if not row:
+        return True
+    attachment = E["ir.attachment"].sudo().browse(row[0])
+    try:
+        raw = avatar_bytes(attachment.raw)
+    except Exception:
+        # Unreadable image: treat as an existing image so it is never overwritten.
+        return False
+    if not raw:
+        return False
+    if hasattr(person, "_avatar_generate_svg") and person.name:
+        try:
+            if raw == avatar_bytes(person._avatar_generate_svg()):
+                return True
+        except Exception:
+            pass
+
+    # Odoo generated the same initials SVG when the user had an earlier name.
+    # Match the complete generated templates, not the size of the file.
+    try:
+        svg = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        svg = ""
+    generated = (
+        r'<\?xml version="1\.0" encoding="UTF-8" \?><svg height="180" width="180" '
+        r'xmlns="http://www\.w3\.org/2000/svg" xmlns:xlink="http://www\.w3\.org/1999/xlink">'
+        r'<rect fill="#[0-9A-Fa-f]{6}" height="180" width="180"/>'
+        r'<text fill="#ffffff" font-size="96" text-anchor="middle" x="90" y="125" '
+        r'font-family="sans-serif">(?:&#?\w+;|[^<>&])</text></svg>',
+    )
+    generated_text = (
+        r"<\?xml version='1\.0' encoding='UTF-8' \?><svg height='180' width='180' "
+        r"xmlns='http://www\.w3\.org/2000/svg'>"
+        r"<rect fill='#[0-9A-Fa-f]{6}' height='180' width='180'/>"
+        r"<text fill='#ffffff' font-size='(?:104|86)' font-weight='bold' text-anchor='middle' "
+        r"x='90' y='124' font-family='sans-serif'>[^<>]{1,20}</text></svg>"
+    )
+    import re
+    if svg and (re.fullmatch("".join(generated), svg) or re.fullmatch("".join(generated_text), svg)):
+        return True
+
+    digest = hashlib.sha1(raw).hexdigest()
+    try:
+        from odoo.tools.misc import file_open
+        for path in (
+            "base/static/img/avatar_grey.png",
+            "base/static/img/avatar_placeholder_company.png",
+            "base/static/img/avatar_placeholder_delivery.png",
+            "base/static/img/avatar_placeholder_invoice.png",
+            "base/static/img/avatar_placeholder_other.png",
+        ):
+            try:
+                with file_open(path, "rb") as handle:
+                    if hashlib.sha1(handle.read()).hexdigest() == digest:
+                        return True
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    return False
+
+
 E = env(su=True, context=dict(env.context, **MAIL_SAFE))  # noqa: F821
 cr = E.cr
 if not APPLY:
@@ -238,9 +322,8 @@ if wanted_currency:
         note("company", "currency", "ERROR", company.currency_id.name, wanted_currency, "currency not found")
     elif company.currency_id.id == currency.id:
         note("company", "currency", "OK", company.currency_id.name, wanted_currency, "already the standard value")
-        if not currency.active and APPLY:
-            currency.active = True
-            note("company", "currency active", "FILL", "inactive", "active", "activate the standard currency")
+        if not currency.active:
+            note("company", "currency active", "SKIP", "inactive", "active", "currency is inactive; activate it manually if needed")
     elif not company.currency_id:
         note("company", "currency", "FILL", "(empty)", wanted_currency, "empty")
         writes_company["currency_id"] = currency.id
@@ -321,6 +404,123 @@ else:
     else:
         note("signin", "entra_login_logo", "SKIP", "already set", signin_logo["file"], "never overwritten")
 
+
+# ------------------------------------------------ address as one group, optional replacements
+ADDRESS = (
+    ("street", "street", "company.street"),
+    ("street2", "street2", "company.street2"),
+    ("city", "city", "company.city"),
+    ("zip", "zip", "company.zip"),
+    ("state_id", "state", "company.state"),
+    ("country_id", "country", "company.country"),
+)
+REPLACE = set(OPTIONS.get("replace") or [])
+unknown_replace = REPLACE - {"legal_name", "address", "logo"}
+if unknown_replace:
+    raise RuntimeError("ABORT: unknown replacement option: %s" % ", ".join(sorted(unknown_replace)))
+
+def company_row(label):
+    for row in PLAN:
+        if row["area"] == "company" and row["field"] == label:
+            return row
+    return None
+
+address_current = {}
+address_target = {}
+address_display = {}
+address_lookup_error = False
+for field, label, path in ADDRESS:
+    current = partner[field]
+    wanted = text(cfg(path))
+    if field in ("state_id", "country_id"):
+        wanted = wanted.upper()
+        address_current[field] = current.code if current else ""
+        found = None
+        if wanted:
+            model = "res.country.state" if field == "state_id" else "res.country"
+            domain = [("code", "=", wanted)]
+            if field == "state_id":
+                country_code = text(cfg("company.country")).upper() or (partner.country_id.code or "")
+                if country_code:
+                    domain.append(("country_id.code", "=", country_code))
+            found = E[model].search(domain, limit=1)
+            if not found:
+                address_lookup_error = True
+        address_target[field] = found.id if found else False
+    else:
+        address_current[field] = text(current)
+        address_target[field] = wanted or False
+    address_display[field] = wanted
+
+def address_differs(field):
+    current = text(address_current[field])
+    wanted = text(address_display[field])
+    if not current or not wanted:
+        return False
+    if field == "zip":
+        return current.split("-")[0] != wanted.split("-")[0]
+    return current.casefold() != wanted.casefold()
+
+conflicting_address = [label for field, label, _ in ADDRESS if address_differs(field)]
+if conflicting_address:
+    for field, label, _ in ADDRESS:
+        row = company_row(label)
+        if field in writes_partner:
+            writes_partner.pop(field)
+            if row is not None:
+                row["action"] = "SKIP"
+                row["reason"] = "existing address differs (%s); whole address kept" % ", ".join(conflicting_address)
+        elif row is not None and row["action"] in ("NO_VALUE",):
+            pass
+
+OPTIONAL_PREVIEW = []
+
+def optional_item(option, label, old, new):
+    OPTIONAL_PREVIEW.append({
+        "option": option,
+        "enabled": option in REPLACE,
+        "field": label,
+        "old": old,
+        "new": new,
+    })
+
+if legal and text(company.name) and text(company.name).casefold() != legal.casefold() \
+        and text(company.name).lower() not in PLACEHOLDER_COMPANY_NAMES:
+    optional_item("legal_name", "name (legal name)", text(company.name), legal)
+    if "legal_name" in REPLACE:
+        writes_company["name"] = legal
+        row = company_row("name (legal name)")
+        row.update(action="REPLACE", reason="optional replacement legal_name enabled")
+
+if logo_asset and not company.uses_default_logo and company.logo:
+    logo_size_now, logo_sha_now = stored_image("res.company", company.id, "logo")
+    if not logo_sha_now:
+        logo_size_now, logo_sha_now = stored_image("res.partner", partner.id, "image_1920")
+    if logo_sha_now != logo_asset["sha1"]:
+        old_logo = "custom logo (%d bytes, sha1 %s)" % (logo_size_now, logo_sha_now[:12])
+        new_logo = "%s (%d bytes, sha1 %s)" % (logo_asset["file"], logo_asset["bytes"], logo_asset["sha1"][:12])
+        optional_item("logo", "logo", old_logo, new_logo)
+        if "logo" in REPLACE:
+            writes_company["logo"] = logo_asset["data"]
+            row = company_row("logo")
+            row.update(action="REPLACE", reason="optional replacement logo enabled")
+
+if conflicting_address and not address_lookup_error:
+    for field, label, _ in ADDRESS:
+        old = text(address_current[field])
+        new = text(address_display[field])
+        if old != new:
+            optional_item("address", label, old or "(empty)", new or "(empty)")
+        if "address" in REPLACE:
+            writes_partner[field] = address_target[field]
+            row = company_row(label)
+            if row is not None:
+                row.update(action="REPLACE" if old != new else "OK",
+                           wanted=short(new) or "(empty)",
+                           reason="optional replacement address enabled; whole address")
+elif "address" in REPLACE and address_lookup_error:
+    note("company", "address", "ERROR", "", "", "cannot replace address: state or country code not found")
+
 # ---------------------------------------------------------------- admin user (owner)
 login = text(cfg("admin_user.login"))
 users = E["res.users"].with_context(active_test=False).search([("login", "=ilike", login)])
@@ -329,11 +529,11 @@ if not users:
     note("admin_user", "user", "MISSING", "", login, "no user with this login; create it during provisioning")
 elif len(users) > 1:
     note("admin_user", "user", "ERROR", str(users.ids), login, "more than one user has this login")
+elif not users[0].active:
+    note("admin_user", "user", "SKIP", "archived", "active", "archived user; skipped entirely")
 else:
     user = users[0]
     up = user.partner_id
-    if not user.active:
-        note("admin_user", "active", "SKIP", "archived", "active", "archived user is not changed by seeding")
     if plan_text("admin_user", "name", up.name, cfg("admin_user.name")):
         writes_user_partner["name"] = text(cfg("admin_user.name"))
     if text(up.email).lower() == login.lower():
@@ -344,7 +544,17 @@ else:
     else:
         note("admin_user", "email", "SKIP", up.email, login, "a different email exists; never overwritten")
     if "function" in up._fields:
-        if plan_text("admin_user", "title (job position)", up.function, cfg("admin_user.title")):
+        employee_titles = []
+        if "hr.employee" in E:
+            employees = E["hr.employee"].sudo().with_context(active_test=False).search([("user_id", "=", user.id)])
+            for employee in employees:
+                value = text(employee.job_title) if "job_title" in employee._fields else ""
+                if value:
+                    employee_titles.append(value)
+        if not text(up.function) and employee_titles and text(cfg("admin_user.title")):
+            note("admin_user", "title (job position)", "SKIP", short(", ".join(employee_titles)),
+                 short(cfg("admin_user.title")), "the employee record already has a job title; never overwritten")
+        elif plan_text("admin_user", "title (job position)", up.function, cfg("admin_user.title")):
             writes_user_partner["function"] = text(cfg("admin_user.title"))
     if plan_text("admin_user", "timezone", up.tz, wanted_tz, PLACEHOLDER_TIMEZONES):
         writes_user_partner["tz"] = wanted_tz
@@ -353,11 +563,11 @@ else:
         note("admin_user", "photo", "NO_VALUE", "", "", "no photo file in the config")
     else:
         current_size, current_sha = stored_image("res.partner", up.id, "image_1920")
-        placeholder = (not current_size) or current_size <= 1024
+        placeholder = is_default_avatar(up)
         if current_sha == photo["sha1"]:
             note("admin_user", "photo", "OK", "same file as the config", photo["file"], "already the headshot")
         elif placeholder:
-            note("admin_user", "photo", "FILL", "default avatar" if up.image_1920 else "(empty)",
+            note("admin_user", "photo", "FILL", "default avatar" if current_size else "(empty)",
                  "%s (%s bytes)" % (photo["file"], photo["bytes"]), "default avatar counts as empty")
             writes_user_partner["image_1920"] = photo["data"]
         else:
@@ -366,18 +576,26 @@ else:
                  photo["file"], "an existing photo is never overwritten")
 
 # ---------------------------------------------------------------- write (apply mode only)
+plan_errors = [row for row in PLAN if row["action"] == "ERROR"]
 written = []
-if APPLY:
-    if writes_partner:
-        partner.write(writes_partner)
-        written += ["company.%s" % k for k in writes_partner]
-    if writes_company:
-        company.write(writes_company)
-        written += ["company.%s" % k for k in writes_company]
-    if writes_user_partner and len(users) == 1:
-        users[0].partner_id.write(writes_user_partner)
-        written += ["admin_user.%s" % k for k in writes_user_partner]
-    E.flush_all()
+aborted = ""
+if APPLY and plan_errors:
+    aborted = "plan contains %d error(s); nothing written" % len(plan_errors)
+if APPLY and not aborted:
+    try:
+        if writes_partner:
+            partner.write(writes_partner)
+            written += ["company.%s" % k for k in writes_partner]
+        if writes_company:
+            company.write(writes_company)
+            written += ["company.%s" % k for k in writes_company]
+        if writes_user_partner and len(users) == 1:
+            users[0].partner_id.write(writes_user_partner)
+            written += ["admin_user.%s" % k for k in writes_user_partner]
+        E.flush_all()
+    except Exception as exc:
+        cr.rollback()
+        aborted = "write failed and was rolled back: %s" % exc
 
 mail_after = E["mail.mail"].sudo().search_count([]) if "mail.mail" in E else 0
 
@@ -392,6 +610,18 @@ for row in PLAN:
     counts[row["action"]] = counts.get(row["action"], 0) + 1
 print("SUMMARY " + " ".join("%s=%s" % (k, v) for k, v in sorted(counts.items())))
 print("MAIL mail_mail before=%s after=%s (seeding never sends mail)" % (mail_before, mail_after))
+for item in OPTIONAL_PREVIEW:
+    print("OPTIONAL %s (%s): %s: %s -> %s" % (
+        item["option"], "ON" if item["enabled"] else "off by default",
+        item["field"], item["old"], item["new"]))
+if APPLY and not aborted and mail_after != mail_before:
+    aborted = "mail queue changed (%s -> %s); rolled back" % (mail_before, mail_after)
+if plan_errors and not APPLY:
+    print("ERRORS: %d; applying this plan would abort without writing" % len(plan_errors))
+if aborted:
+    cr.rollback()
+    print("ABORTED: " + aborted)
+    raise RuntimeError("ABORT: " + aborted)
 if APPLY:
     print("WRITTEN " + (", ".join(written) if written else "nothing"))
     if COMMIT:

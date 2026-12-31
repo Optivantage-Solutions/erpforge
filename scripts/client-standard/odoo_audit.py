@@ -81,6 +81,88 @@ def stored_image(model, res_id, field):
     return (row[0], row[1]) if row else (0, "")
 
 
+def avatar_bytes(value):
+    if not value:
+        return b""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    content = getattr(value, "content", None)
+    if isinstance(content, (bytes, bytearray, memoryview)):
+        return bytes(content)
+    raise ValueError("unsupported binary value")
+
+
+def is_default_avatar(person):
+    """True only when the stored image is missing or equals an Odoo default avatar."""
+    cr.execute(
+        "SELECT id, COALESCE(checksum, '') FROM ir_attachment "
+        "WHERE res_model = 'res.partner' AND res_id = %s AND res_field = 'image_1920' "
+        "ORDER BY id DESC LIMIT 1",
+        (person.id,),
+    )
+    row = cr.fetchone()
+    if not row:
+        return True
+    attachment = E["ir.attachment"].sudo().browse(row[0])
+    try:
+        raw = avatar_bytes(attachment.raw)
+    except Exception:
+        # Unreadable image: treat as an existing image so it is never overwritten.
+        return False
+    if not raw:
+        return False
+    if hasattr(person, "_avatar_generate_svg") and person.name:
+        try:
+            if raw == avatar_bytes(person._avatar_generate_svg()):
+                return True
+        except Exception:
+            pass
+
+    # Odoo generated the same initials SVG when the user had an earlier name.
+    # Match the complete generated templates, not the size of the file.
+    try:
+        svg = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        svg = ""
+    generated = (
+        r'<\?xml version="1\.0" encoding="UTF-8" \?><svg height="180" width="180" '
+        r'xmlns="http://www\.w3\.org/2000/svg" xmlns:xlink="http://www\.w3\.org/1999/xlink">'
+        r'<rect fill="#[0-9A-Fa-f]{6}" height="180" width="180"/>'
+        r'<text fill="#ffffff" font-size="96" text-anchor="middle" x="90" y="125" '
+        r'font-family="sans-serif">(?:&#?\w+;|[^<>&])</text></svg>',
+    )
+    generated_text = (
+        r"<\?xml version='1\.0' encoding='UTF-8' \?><svg height='180' width='180' "
+        r"xmlns='http://www\.w3\.org/2000/svg'>"
+        r"<rect fill='#[0-9A-Fa-f]{6}' height='180' width='180'/>"
+        r"<text fill='#ffffff' font-size='(?:104|86)' font-weight='bold' text-anchor='middle' "
+        r"x='90' y='124' font-family='sans-serif'>[^<>]{1,20}</text></svg>"
+    )
+    import re
+    if svg and (re.fullmatch("".join(generated), svg) or re.fullmatch("".join(generated_text), svg)):
+        return True
+
+    digest = hashlib.sha1(raw).hexdigest()
+    try:
+        from odoo.tools.misc import file_open
+        for path in (
+            "base/static/img/avatar_grey.png",
+            "base/static/img/avatar_placeholder_company.png",
+            "base/static/img/avatar_placeholder_delivery.png",
+            "base/static/img/avatar_placeholder_invoice.png",
+            "base/static/img/avatar_placeholder_other.png",
+        ):
+            try:
+                with file_open(path, "rb") as handle:
+                    if hashlib.sha1(handle.read()).hexdigest() == digest:
+                        return True
+            except OSError:
+                continue
+    except ImportError:
+        pass
+    return False
+
+
 E = env(su=True)  # noqa: F821
 cr = E.cr
 cr.execute("SET TRANSACTION READ ONLY")
@@ -112,7 +194,7 @@ def module_state(name):
 
 
 sso_state, sso_version = module_state("erpforge_entra_sso")
-standard_version = text(cfg("standard.entra_sso_version")) or "20.0.1.4.0"
+standard_version = text(cfg("standard.entra_sso_version")) or "20.0.1.5.1"
 if sso_state != "installed":
     check("module.erpforge_entra_sso", "FAIL", "state %s" % sso_state)
 elif version_tuple(sso_version) >= version_tuple(standard_version):
@@ -154,8 +236,14 @@ for key, label in (("erpforge_entra_sso.tenant_id", "entra.tenant_id"), ("erpfor
         check("sso." + key.rsplit(".", 1)[1], "FAIL", "stored value differs from the config")
     else:
         check("sso." + key.rsplit(".", 1)[1], "PASS", "set")
-check("sso.client_secret", "PASS" if param("erpforge_entra_sso.client_secret") else "FAIL",
-      "client secret %s" % ("set" if param("erpforge_entra_sso.client_secret") else "missing"))
+import os
+
+if param("erpforge_entra_sso.client_secret"):
+    check("sso.client_secret", "PASS", "client secret set")
+elif os.environ.get("ERPFORGE_ENTRA_CLIENT_SECRET"):
+    check("sso.client_secret", "PASS", "client secret set in the environment")
+else:
+    check("sso.client_secret", "FAIL", "client secret missing")
 expires = param("erpforge_entra_sso.client_secret_expires")
 if not expires:
     check("sso.client_secret_expiry_recorded", "FAIL", "expiry not recorded")
@@ -213,8 +301,8 @@ else:
     check("users.owner_timezone", "PASS" if tz == text(cfg("company.timezone")) else "FAIL", "tz %s" % (tz or "(empty)"))
     size, sha = stored_image("res.partner", owner.partner_id.id, "image_1920")
     photo = (CONFIG.get("_assets") or {}).get("admin_user.photo")
-    if not size or size <= 1024:
-        check("users.owner_photo", "FAIL", "default avatar (%d bytes)" % size)
+    if is_default_avatar(owner.partner_id):
+        check("users.owner_photo", "FAIL", "no photo or Odoo default avatar (%d bytes)" % size)
     elif photo and sha == photo["sha1"]:
         check("users.owner_photo", "PASS", "headshot from the config (%d bytes)" % size)
     else:

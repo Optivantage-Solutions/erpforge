@@ -49,4 +49,4 @@ entra:
   client_secret_expires: "2030-01-01"   # the secret itself is stored in the secret store, never here
 
 standard:
-  entra_sso_version: "20.0.1.4.0"  # minimum erpforge_entra_sso version the audit accepts
+  entra_sso_version: "20.0.1.5.1"  # minimum erpforge_entra_sso version the audit accepts
