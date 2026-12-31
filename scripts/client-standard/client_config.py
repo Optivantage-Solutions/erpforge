@@ -57,6 +57,7 @@ SCHEMA: dict[str, bool] = {
     "entra.client_id": False,
     "entra.client_secret_expires": False,
     "standard.entra_sso_version": False,
+    "standard.products_app": False,
 }
 
 DEFAULTS = {

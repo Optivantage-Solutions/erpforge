@@ -154,6 +154,17 @@ applied to a live database.
 - [ ] Administrator photo, name and title (`admin_user.title`, stored in the user's contact field `res.partner.function`, shown as Job Position).
 - [ ] Apply only after the dry run is reviewed and, on a live database, after the owner's go-ahead and a verified backup: add `--apply --commit`. `--apply` without `--commit` rehearses the writes and rolls them back.
 
+## Products app
+
+Applies to every client with Sales or Inventory installed.
+
+- [ ] `erpforge_products_app` from `Optivantage-Solutions/optivantage-odoo-apps` is installed at version 20.0.1.0.0 or newer. On an existing client, install it on staging or a test copy first and get the owner's approval before a live change.
+- [ ] If `erpforge_showroom_catalog` is installed, the automatically installed `erpforge_products_app_showroom` integration is installed too.
+- [ ] The home screen shows **Products** and opens product templates with photos, with a list view. Categories show only visible categories when the showroom catalog is installed.
+- [ ] Sales, Inventory and Purchase users can see the app; portal users cannot. **Categories** is visible only to managers, and **Product Variants** only when product variants are enabled.
+- [ ] Any client-specific visibility, hidden categories or extra search fields are set with `erpforge_products_app.*` system parameters, not by copying or changing the addon.
+- [ ] To opt a client out intentionally, set `standard.products_app: disabled` in its private config; otherwise the database audit requires the addon.
+
 ## 10. Verification
 
 ```bash
