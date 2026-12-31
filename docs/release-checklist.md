@@ -49,14 +49,14 @@ public beta; unchecked items below are tracked toward `v1.0.0`.
 
 ## 5. Docs & community files
 
-- [ ] `README.md` reflects all four phases complete
+- [ ] `README.md` reflects all four stages complete
 - [ ] `docs/migration-from-odoosh.md` smoke-tested against a Community dump
 - [ ] `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md` present with real contacts
 - [ ] `LICENSE` is Apache-2.0 and intentional
 
 ## 6. CI & packaging
 
-- [ ] All Phase 1–4 CI jobs green on `main` with **zero AWS credentials**
+- [ ] All Stage 1–4 CI jobs green on `main` with **zero AWS credentials**
 - [ ] Shared-host OpenTofu fmt/validate + tflint + checkov clean
 - [ ] Shared-host Compose config + `shared-tenant` pytest green
 - [ ] Agent pytest includes shared-host validation cases
@@ -66,7 +66,7 @@ public beta; unchecked items below are tracked toward `v1.0.0`.
 
 - [x] Publish clean public repository `Optivantage-Solutions/erpforge`
 - [x] Tag annotated pre-release: `git tag -a v0.1.0-beta -m "v0.1.0-beta"` and push tags
-- [x] Create GitHub Pre-Release `v0.1.0-beta` notes summarizing Phases 1–4
+- [x] Create GitHub Pre-Release `v0.1.0-beta` notes summarizing Stages 1–4
 - [ ] Tag stable release `v1.0.0` once the remaining items are complete
 - [ ] Announce install path: `pip install erpforge` / clone URL / tofu modules
 
