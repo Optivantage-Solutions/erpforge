@@ -1,0 +1,142 @@
+# New client Odoo checklist
+
+The standard for every client Odoo. Each new client follows this list, and each
+existing client is brought in line with it. The scripts in
+[`scripts/client-standard/`](../scripts/client-standard/) automate the parts that
+can be checked or filled by machine. Anything they cannot do yet is marked
+**manual**.
+
+Client-specific values (names, logo, address, domain, Microsoft IDs) come from a
+per-client config file. Start from
+[`scripts/client-standard/example-client.yaml`](../scripts/client-standard/example-client.yaml).
+Keep the filled-in file outside this repository; real client configs are ignored
+by git. Never put passwords, client secrets or API keys in it.
+
+## Names
+
+Every client has two names:
+
+| Name | Config key | Where it is used |
+|---|---|---|
+| Friendly display name | `company.display_name` (or `signin.display_name`) | Sign-in page, welcome text, "employees of ..." text |
+| Legal company name | `company.legal_name` | Company record (`res.company.name`), official documents, reports |
+
+The welcome line on the sign-in page is "Welcome to {display name}" unless the
+optional sign-in "Welcome headline" (`signin.welcome_headline`) is set. When the
+sign-in display name is empty, the sign-in module falls back to the company
+name, then to a neutral default. The sign-in logo falls back to the company
+logo, and the homepage link falls back to the company website. So seeding fills
+the company record first, and only fills a sign-in field when it should differ
+from that fallback.
+
+## Before starting
+
+- [ ] Owner approval for the new client and its host.
+- [ ] Private config file filled in and checked: `python3 scripts/client-standard/client_standard.py check --config <file>`.
+- [ ] Logo as PNG, and the administrator headshot if one is used.
+
+## 1. Provisioning (manual, scripted where the host tooling allows)
+
+- [ ] Tenant container (shared host) or database (dedicated host) created, no demo data.
+- [ ] `odoo.conf`: `db_name` set, `dbfilter = ^<database>$`, `list_db = False`, `proxy_mode = True`.
+- [ ] `web.base.url` = `https://<domain>` and `web.base.url.freeze = True`.
+- [ ] Container publishes no host ports; only the reverse proxy reaches it.
+
+## 2. HTTPS and reverse proxy (manual)
+
+- [ ] DNS record for the domain points at the host (DNS only, not proxied, when the proxy gets its own certificate).
+- [ ] Site block serves HTTPS with an automatically renewed certificate.
+- [ ] Plain HTTP redirects to HTTPS.
+- [ ] `/web/database` and `/web/database/*` are blocked with a `handle` block placed before the catch-all proxy. A bare `respond` can be ordered after the catch-all and never run.
+- [ ] Reload the proxy gracefully instead of restarting it when other sites share it.
+
+## 3. Backups
+
+- [ ] Daily backup job for this tenant (database dump and filestore) to private, encrypted storage.
+- [ ] Before every change: a manual backup, verified by reading it back (dump readable, table count, filestore files).
+
+## 4. Mail
+
+- [ ] No outgoing mail server until the owner approves mail.
+- [ ] Optionally point `smtp_server` at a closed local port so any send fails instead of leaving the host.
+- [ ] Seeding and user setup run with mail-suppressing context, so no invitation or notice is queued.
+
+## 5. Users
+
+- [ ] Operator administrator: login and email are the `admin_user.login` in the config, administrator rights, no password (signs in with Microsoft).
+- [ ] Assistant user for automation: API key only, random password not stored, no second factor. Store the key in the secret store and record its expiry.
+- [ ] Default administrator (uid 2, `admin`) archived.
+- [ ] `auth_ldap` not installed: it would bypass strict Microsoft-only sign-in.
+
+## 6. Microsoft sign-in
+
+- [ ] `erpforge_entra_sso` installed at the standard version (`standard.entra_sso_version`) or newer.
+- [ ] Microsoft app registration: single tenant; redirect `https://<domain>/auth_entra/callback`; scopes openid, profile, email; email claim in the ID token; assignment required, only approved users assigned.
+- [ ] Tenant ID and client ID stored in the database parameters; client secret copied from the secret store; expiry recorded in `erpforge_entra_sso.client_secret_expires` and in the secret store.
+- [ ] `erpforge_entra_sso.sso_only = true` and `erpforge_entra_sso.sso_only_strict = true`.
+- [ ] Break-glass off (`erpforge_entra_sso.break_glass_enabled = false`), password allowlist empty.
+- [ ] Sign-up by invitation only (`auth_signup.invitation_scope = b2b`), password reset off (`auth_signup.reset_password = False`).
+- [ ] If the environment variable `ERPFORGE_ENTRA_SSO_ONLY` is set, record it: it overrides the database setting.
+
+## 7. Break-glass (manual)
+
+- [ ] Recovery procedure written in the host's private admin notes: who may run it, server-side steps to turn strict mode off and restore access, and how to return to Microsoft-only afterwards.
+- [ ] Recovery tested in a transaction and rolled back, or on a staging copy.
+
+## 8. Branded sign-in
+
+Needs the `erpforge_entra_sso` release that adds the sign-in branding fields.
+
+- [ ] Display name (friendly name).
+- [ ] Logo: leave empty to use the company logo unless a separate sign-in logo is wanted.
+- [ ] Short description.
+- [ ] Homepage: leave empty to use the company website.
+- [ ] Support contact.
+- [ ] Brand color (hex).
+- [ ] Welcome headline, only when the welcome line should differ from "Welcome to {display name}".
+- [ ] Support contact: leave empty to use the sign-in module's default support contact.
+
+## 9. Seed data
+
+A new database must not stay blank. Run the seed as a dry run first:
+
+```bash
+python3 scripts/client-standard/client_standard.py seed --config <private config> \
+  | <odoo shell command for the database>
+```
+
+The dry run is read-only. For each field it prints FILL (empty, would be
+filled), OK (already the standard value), SKIP (a different value exists and is
+never overwritten), FALLBACK (left empty so the sign-in page uses the company
+value), PENDING (field not installed yet) or NO_VALUE (nothing in the config).
+
+Only empty values are filled. These Odoo defaults count as empty: company name
+"My Company", the default logo, the default avatar, and timezone UTC.
+
+- [ ] Company name = legal name.
+- [ ] Company logo.
+- [ ] Address, phone, website, email (company record only).
+- [ ] Timezone America/New_York, currency USD, date format MM/DD/YYYY.
+- [ ] Sign-in display name and the other sign-in fields, once the branding release is installed.
+- [ ] Administrator photo, name and title.
+- [ ] Apply only after the dry run is reviewed and, on a live database, after the owner's go-ahead and a verified backup: add `--apply --commit`. `--apply` without `--commit` rehearses the writes and rolls them back.
+
+## 10. Verification
+
+```bash
+python3 scripts/client-standard/client_standard.py audit --config <private config> \
+  | <odoo shell command for the database>
+
+scripts/client-standard/host_audit.sh --domain <domain> --database <database> \
+  --conf <odoo.conf> --caddy <site file> --backup-name <tenant>
+```
+
+- [ ] Every database check passes: module versions, sign-in security, URL, users, company data, administrator photo, mail.
+- [ ] Every host and public check passes: config, Caddy block, daily backup, HTTPS, redirect, database manager blocked, Microsoft-only login page.
+- [ ] Administrator can sign in with Microsoft (owner or client confirms).
+
+## Drift
+
+Run the same audit on every client on a schedule or after each upgrade. Record
+results outside this repository. Fix drift on staging or a test copy first; a
+live change needs the owner's approval.
