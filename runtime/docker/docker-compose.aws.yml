@@ -17,6 +17,8 @@ services:
     environment:
       DOMAIN: ${DOMAIN:?DOMAIN is required}
       ERP_DOMAIN: ${ERP_DOMAIN:?ERP_DOMAIN is required}
+      # Written by bootstrap-host.sh together with workers in odoo.conf.
+      ODOO_WORKERS: ${ODOO_WORKERS:-0}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

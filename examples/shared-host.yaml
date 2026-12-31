@@ -20,6 +20,8 @@ spec:
     - name: demo-alpha
       domain: alpha.shared.example.com
       odoo_version: "18.0"
+      # Odoo workers; omit or set 0 for a single process. Caddy routes follow this value.
+      workers: 0
     - name: demo-beta
       domain: beta.shared.example.com
       odoo_version: "18.0"

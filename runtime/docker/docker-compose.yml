@@ -15,6 +15,7 @@ services:
       - "443:443"
     environment:
       ERP_DOMAIN: ${ERP_DOMAIN:-localhost}
+      ODOO_WORKERS: ${ODOO_WORKERS:-0}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -37,6 +38,7 @@ services:
     # Multi-arch (linux/arm64 + linux/amd64) is produced via Dockerfile TARGETARCH
     # and `docker buildx build --platform linux/arm64,linux/amd64`.
     restart: unless-stopped
+    command: ["odoo", "--workers=${ODOO_WORKERS:-0}"]
     expose:
       - "8069"
       - "8072"

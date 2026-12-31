@@ -49,6 +49,7 @@ from that fallback.
 - [ ] Plain HTTP redirects to HTTPS.
 - [ ] `/web/database` and `/web/database/*` are blocked with a `handle` block placed before the catch-all proxy. A bare `respond` can be ordered after the catch-all and never run.
 - [ ] Websockets: route `/websocket*` and `/longpolling*` with Caddy `reverse_proxy`, before the catch-all. When `workers` is greater than 0, send them to `gevent_port` (default 8072). When `workers = 0` (the Odoo default if unset), Odoo does not start a gevent process, so send them to the main HTTP port (default 8069). Caddy handles the upgrade automatically. Recheck this route whenever the worker count changes.
+- [ ] Set the worker count once so the generated proxy follows it: `workers` on each tenant in the shared-host manifest (then run `shared-tenant render`), `ODOO_WORKERS` in the single-host Compose `.env`, or `bootstrap-host.sh --workers N` for a dedicated AWS host. Rerunning the dedicated-host bootstrap without `--workers` preserves the existing value.
 - [ ] A websocket upgrade to `https://<domain>/websocket` returns **101 Switching Protocols**. Include `Origin: https://<domain>`, because Odoo rejects upgrades without it. A failed upgrade shows users "Real-time connection lost". Run:
 
   ```bash
@@ -161,7 +162,7 @@ scripts/client-standard/host_audit.sh --domain <domain> --database <database> \
 ```
 
 - [ ] Every database check passes: module versions, sign-in security, URL, users, company data, administrator photo, mail.
-- [ ] Every host and public check passes: config, Caddy block, daily backup, HTTPS, redirect, database manager blocked, Microsoft-only login page, websocket upgrade returns 101.
+- [ ] Every host and public check passes: config, Caddy block, daily backup, HTTPS, redirect, database manager blocked, Microsoft-only login page, websocket upgrade returns 101, Caddy websocket routing matches workers.
 - [ ] Administrator can sign in with Microsoft (owner or client confirms).
 
 ## Drift

@@ -425,5 +425,88 @@ elif "-w" in args:
         self.assertIn("no response", row)
 
 
+class WebsocketRoutingAuditTests(unittest.TestCase):
+    def audit(self, conf_text, caddy_text):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            conf = tmp / "odoo.conf"
+            caddy = tmp / "site.caddy"
+            conf.write_text("[options]\ndb_name = example_prod\n" + conf_text)
+            caddy.write_text(caddy_text)
+            curl = tmp / "curl"
+            curl.write_text("#!/usr/bin/env bash\nexit 7\n")
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=str(tmp) + os.pathsep + os.environ["PATH"])
+            out = subprocess.run(
+                ["bash", str(HERE / "host_audit.sh"), "--domain", "app.example.com",
+                 "--database", "example_prod", "--conf", str(conf), "--caddy", str(caddy)],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stderr, "")
+        return {line.split("|", 2)[1]: line.split("|", 2)[2]
+                for line in out.stdout.splitlines() if line.startswith("CHECK|")}
+
+    @staticmethod
+    def site(ws, lp=None, domain="app.example.com"):
+        lp = ws if lp is None else lp
+        return (
+            f"{domain} {{\n"
+            "  @db path /web/database /web/database/*\n"
+            "  handle @db {\n    respond 404\n  }\n"
+            f"  handle /websocket* {{\n    reverse_proxy erp:{ws}\n  }}\n"
+            f"  handle /longpolling* {{\n    reverse_proxy erp:{lp}\n  }}\n"
+            "  handle {\n    reverse_proxy erp:8069\n  }\n"
+            "}\n"
+        )
+
+    def test_matching_routes_pass(self):
+        for conf, port in (
+            ("", 8069), ("workers = 0\n", 8069), ("workers =\n", 8069),
+            ("workers = 1\n", 8072), ("workers = 2\n", 8072),
+            ("workers = 2\ngevent_port = 9000\n", 9000),
+            ("workers = 0\nhttp_port = 9001\n", 9001),
+        ):
+            with self.subTest(conf=conf):
+                row = self.audit(conf, self.site(port))["caddy.websocket_routing"]
+                self.assertTrue(row.startswith("PASS|"), row)
+
+    def test_mismatches_fail_with_hint(self):
+        for conf, ws, lp, expected in (
+            ("", 8072, 8072, 8069),
+            ("workers = 0\n", 8072, 8072, 8069),
+            ("workers = 2\n", 8069, 8069, 8072),
+            ("workers = 2\n", 8072, 8069, 8072),
+            ("workers = 0\n", 8069, 8072, 8069),
+        ):
+            with self.subTest(conf=conf, ws=ws, lp=lp):
+                rows = self.audit(conf, self.site(ws, lp))
+                row = rows["caddy.websocket_routing"]
+                self.assertTrue(row.startswith("FAIL|websocket routing mismatch:"), row)
+                self.assertIn(f"must go to port {expected}", row)
+                self.assertIn("Fix the Caddy route", row)
+                self.assertTrue(rows["public.websocket"].startswith("FAIL|"))
+                self.assertIn(f"must go to port {expected}", rows["public.websocket"])
+
+    def test_fallback_and_other_sites(self):
+        other = self.site(8072, domain="other.example.com")
+        fallback = "app.example.com {\n  handle {\n    reverse_proxy erp:8069\n  }\n}\n"
+        rows = self.audit("workers = 0\n", other + fallback)
+        self.assertTrue(rows["caddy.websocket_routing"].startswith("PASS|"), rows)
+        rows = self.audit("workers = 2\n", fallback)
+        self.assertTrue(rows["caddy.websocket_routing"].startswith("FAIL|"), rows)
+
+    def test_single_host_template(self):
+        template = (HERE.parents[1] / "runtime" / "docker" / "Caddyfile").read_text()
+        for workers in ("0", "2"):
+            with self.subTest(workers=workers):
+                row = self.audit(f"workers = {workers}\n", template)["caddy.websocket_routing"]
+                self.assertTrue(row.startswith("PASS|"), row)
+
+    def test_invalid_workers_fail(self):
+        row = self.audit("workers = two\n", self.site(8069))["caddy.websocket_routing"]
+        self.assertTrue(row.startswith("FAIL|invalid workers"), row)
+
+
 if __name__ == "__main__":
     unittest.main()

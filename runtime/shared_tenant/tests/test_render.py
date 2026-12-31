@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
 from shared_tenant.render import (
@@ -156,3 +157,53 @@ def test_example_shared_host_manifest_loads() -> None:
     assert 1 <= len(host.tenants) <= 8
     plan = render_tenant_files(host, templates_dir=TEMPLATES)
     assert plan.files
+
+
+@pytest.mark.parametrize(
+    "settings, workers, port",
+    [
+        ({}, 0, "8069"),
+        ({"workers": None}, 0, "8069"),
+        ({"workers": 0}, 0, "8069"),
+        ({"workers": 1}, 1, "8072"),
+        ({"workers": 3}, 3, "8072"),
+    ],
+)
+def test_websocket_routing_follows_workers(
+    tmp_path: Path, settings: dict, workers: int, port: str
+) -> None:
+    manifest = _write_manifest(
+        tmp_path,
+        [{"name": "demo-alpha", "domain": "alpha.example.com", **settings}],
+    )
+    plan = render_tenant_files(load_host_manifest(manifest), templates_dir=TEMPLATES)
+    caddy = plan.files["Caddyfile.d/demo-alpha.caddy"]
+    for path in ("/websocket*", "/longpolling*"):
+        assert f"handle {path} {{\n\t\treverse_proxy erp-demo-alpha:{port}\n\t}}" in caddy
+    assert "handle {\n\t\treverse_proxy erp-demo-alpha:8069\n\t}" in caddy
+    compose = yaml.safe_load(plan.files["tenants/demo-alpha/docker-compose.yml"])
+    assert compose["services"]["erp-demo-alpha"]["command"] == ["odoo", f"--workers={workers}"]
+    assert f"WORKERS={workers}\n" in plan.files["tenants/demo-alpha/tenant.env"]
+
+
+def test_mixed_worker_counts_are_routed_per_tenant(tmp_path: Path) -> None:
+    manifest = _write_manifest(
+        tmp_path,
+        [
+            {"name": "demo-alpha", "domain": "alpha.example.com", "workers": 0},
+            {"name": "demo-beta", "domain": "beta.example.com", "workers": 2},
+        ],
+    )
+    plan = render_tenant_files(load_host_manifest(manifest), templates_dir=TEMPLATES)
+    assert "erp-demo-alpha:8072" not in plan.files["Caddyfile.d/demo-alpha.caddy"]
+    assert plan.files["Caddyfile.d/demo-beta.caddy"].count("erp-demo-beta:8072") == 2
+
+
+@pytest.mark.parametrize("workers", [-1, True, "2", 1.5])
+def test_rejects_invalid_workers(tmp_path: Path, workers: object) -> None:
+    manifest = _write_manifest(
+        tmp_path,
+        [{"name": "demo-alpha", "domain": "alpha.example.com", "workers": workers}],
+    )
+    with pytest.raises(SharedTenantError, match="workers"):
+        load_host_manifest(manifest)

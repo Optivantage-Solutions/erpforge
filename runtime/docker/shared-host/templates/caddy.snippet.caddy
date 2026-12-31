@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Per-tenant HTTPS site block (auto TLS via Caddy).
-# Placeholders: {{DOMAIN}}, {{TENANT}}
+# Placeholders: {{DOMAIN}}, {{TENANT}}, {{WEBSOCKET_PORT}}
+# WEBSOCKET_PORT is rendered from the tenant's workers: 8072 when workers > 0,
+# otherwise 8069 (workers = 0 or unset).
 
 {{DOMAIN}} {
 	encode gzip zstd
 
 	handle /websocket* {
-		reverse_proxy erp-{{TENANT}}:8072
+		reverse_proxy erp-{{TENANT}}:{{WEBSOCKET_PORT}}
 	}
 
 	handle /longpolling* {
-		reverse_proxy erp-{{TENANT}}:8072
+		reverse_proxy erp-{{TENANT}}:{{WEBSOCKET_PORT}}
 	}
 
 	handle {

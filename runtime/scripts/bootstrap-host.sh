@@ -43,6 +43,7 @@ DB_NAME_OVERRIDE=""
 DB_NAME=""
 ODOO_VERSION="${ODOO_VERSION:-20.0}"
 ADMIN_PASSWD="${ADMIN_PASSWD:-}"
+ODOO_WORKERS_INPUT="${ODOO_WORKERS:-}"
 COMPOSE_FILE_NAME="docker-compose.aws.yml"
 
 usage() {
@@ -58,6 +59,7 @@ Options:
   --init-modules CSV      First-boot -i modules before compose up (stop-after-init)
   --addons-update CSV     Modules to install/update after start (-i/-u)
   --odoo-version VER      Community major line when building (default: 20.0)
+  --workers N           Odoo workers (default: existing odoo.conf value, or 0)
   --admin-passwd STR      Optional admin_passwd for odoo.conf
   -h, --help              Show this help
 EOF
@@ -73,6 +75,9 @@ while [[ $# -gt 0 ]]; do
     --init-modules) INIT_MODULES="${2:-}"; shift 2 ;;
     --addons-update) ADDONS_UPDATE="${2:-}"; shift 2 ;;
     --odoo-version) ODOO_VERSION="${2:-}"; shift 2 ;;
+    --workers)
+      [[ -n "${2:-}" ]] || optivantage_die "--workers requires a number"
+      ODOO_WORKERS_INPUT="$2"; shift 2 ;;
     --admin-passwd) ADMIN_PASSWD="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) optivantage_die "unknown argument: $1" ;;
@@ -94,6 +99,28 @@ fi
 
 [[ -f "${RUNTIME_SRC}/${COMPOSE_FILE_NAME}" ]] \
   || optivantage_die "missing ${RUNTIME_SRC}/${COMPOSE_FILE_NAME}"
+
+# Derive both the Odoo configuration and Caddy routing from one worker count.
+ODOO_WORKERS_RESOLVED=0
+if [[ -n "$ODOO_WORKERS_INPUT" ]]; then
+  ODOO_WORKERS_RESOLVED="$ODOO_WORKERS_INPUT"
+elif [[ -f "$ERP_ROOT/odoo.conf" ]]; then
+  [[ -r "$ERP_ROOT/odoo.conf" ]] || optivantage_die "cannot read existing odoo.conf; pass --workers"
+  ODOO_WORKERS_RESOLVED="$(awk '
+    /^[[:space:]]*workers[[:space:]]*=/ {
+      sub(/^[^=]*=[[:space:]]*/, ""); gsub(/[[:space:]]/, ""); print; exit
+    }' "$ERP_ROOT/odoo.conf")"
+  ODOO_WORKERS_RESOLVED="${ODOO_WORKERS_RESOLVED:-0}"
+fi
+[[ "$ODOO_WORKERS_RESOLVED" =~ ^[0-9]+$ ]] || optivantage_die "workers must be a non-negative integer"
+while [[ "$ODOO_WORKERS_RESOLVED" == 0?* ]]; do
+  ODOO_WORKERS_RESOLVED="${ODOO_WORKERS_RESOLVED#0}"
+done
+if [[ "$ODOO_WORKERS_RESOLVED" != "0" ]]; then
+  WEBSOCKET_PORT=8072
+else
+  WEBSOCKET_PORT=8069
+fi
 
 optivantage_log "bootstrap host root=${ERP_ROOT} domain=${DOMAIN} region=${REGION}"
 
@@ -192,6 +219,7 @@ write_runtime_files() {
 DOMAIN=${env_domain}
 ERP_DOMAIN=${env_domain}
 ODOO_VERSION=${env_odoo_version}
+ODOO_WORKERS=${ODOO_WORKERS_RESOLVED}
 IMAGE_URI=${env_image_uri}
 DB_HOST=${env_db_host}
 DB_PORT=${env_db_port}
@@ -222,6 +250,7 @@ logfile = /var/log/erp/odoo.log
 http_port = 8069
 http_interface = 0.0.0.0
 gevent_port = 8072
+workers = ${ODOO_WORKERS_RESOLVED}
 proxy_mode = True
 list_db = False
 without_demo = all
@@ -242,7 +271,7 @@ EOF
 	encode gzip zstd
 
 	handle /websocket* {
-		reverse_proxy erp:8072 {
+		reverse_proxy erp:${WEBSOCKET_PORT} {
 			header_up Host {host}
 			header_up X-Forwarded-For {remote_host}
 			header_up X-Forwarded-Proto {scheme}
@@ -252,7 +281,7 @@ EOF
 	}
 
 	handle /longpolling* {
-		reverse_proxy erp:8072 {
+		reverse_proxy erp:${WEBSOCKET_PORT} {
 			header_up Host {host}
 			header_up X-Forwarded-For {remote_host}
 			header_up X-Forwarded-Proto {scheme}

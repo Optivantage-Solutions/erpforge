@@ -28,6 +28,7 @@ class TenantSpec:
     db_name: str | None = None
     db_user: str | None = None
     db_password: str | None = None
+    workers: int = 0
 
     def resolved(self) -> TenantSpec:
         db_name = self.db_name or f"erp_{_ident(self.name)}"
@@ -44,6 +45,7 @@ class TenantSpec:
             db_name=db_name,
             db_user=db_user,
             db_password=db_password,
+            workers=self.workers,
         )
 
 
@@ -56,6 +58,11 @@ class HostManifest:
     rds_host: str = "shared-db"
     rds_port: int = 5432
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+def _check_workers(name: str, workers: Any) -> None:
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
+        raise SharedTenantError(f"tenant {name} workers must be a non-negative integer")
 
 
 def _ident(name: str) -> str:
@@ -103,6 +110,10 @@ def load_host_manifest(path: Path) -> HostManifest:
             )
         if not domain:
             raise SharedTenantError(f"tenant {name} requires domain")
+        workers = item.get("workers")
+        if workers is None:
+            workers = 0
+        _check_workers(name, workers)
         tenants.append(
             TenantSpec(
                 name=name,
@@ -111,6 +122,7 @@ def load_host_manifest(path: Path) -> HostManifest:
                 db_name=item.get("db_name"),
                 db_user=item.get("db_user"),
                 db_password=item.get("db_password"),
+                workers=workers,
             )
         )
     names = [t.name for t in tenants]
@@ -163,6 +175,7 @@ def _tenant_mapping(
 ) -> dict[str, str]:
     t = tenant.resolved()
     assert t.db_name and t.db_user and t.db_password
+    _check_workers(t.name, t.workers)
     if host.database_mode == "local":
         db_host = f"db-{t.name}"
         network_internal = "true"
@@ -172,6 +185,8 @@ def _tenant_mapping(
     return {
         "TENANT": t.name,
         "DOMAIN": t.domain,
+        "WORKERS": str(t.workers),
+        "WEBSOCKET_PORT": "8072" if t.workers > 0 else "8069",
         "ODOO_VERSION": t.odoo_version,
         "DB_NAME": t.db_name,
         "DB_USER": t.db_user,
@@ -217,6 +232,7 @@ def render_tenant_files(
             f"DB_PASSWORD={mapping['DB_PASSWORD']}\n"
             f"DB_HOST={mapping['DB_HOST']}\n"
             f"ODOO_VERSION={mapping['ODOO_VERSION']}\n"
+            f"WORKERS={mapping['WORKERS']}\n"
             f"ERP_IMAGE={mapping['ERP_IMAGE']}\n"
         )
 
