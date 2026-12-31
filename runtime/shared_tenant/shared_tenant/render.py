@@ -296,6 +296,8 @@ def _resolve_workers(tenant: TenantSpec, root: Path) -> int:
         config_defaults = False
         for config in configs:
             found = False
+            # Also read a legacy workers entry written before the first section,
+            # so re-rendering can move it into [options] without losing its value.
             section = "options"
             for line in config.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
@@ -340,34 +342,66 @@ def _resolve_workers(tenant: TenantSpec, root: Path) -> int:
 
 def _config_with_workers(content: str, workers: int) -> str:
     lines = content.splitlines(keepends=True)
+    newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+
+    def section_name(line: str) -> str | None:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            return stripped[1:-1].strip()
+        return None
+
+    worker_re = re.compile(r"workers\s*[=:]")
+    section: str | None = None
+    has_workers = False
+    for line in lines:
+        name = section_name(line)
+        if name is not None:
+            section = name
+        elif section == "options" and worker_re.match(line.strip()):
+            has_workers = True
+            break
+
     result: list[str] = []
-    section = "options"
+    section = None
+    seen_options = False
     written = False
 
-    def add_line() -> None:
+    def append_entry(ending: str = newline) -> None:
         nonlocal written
-        if result and not result[-1].endswith("\n"):
-            result[-1] += "\n"
-        result.append(f"workers = {workers}\n")
+        if result and not result[-1].endswith(("\n", "\r")):
+            result[-1] += newline
+        result.append(f"workers = {workers}{ending}")
         written = True
 
     for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            if section == "options" and not written:
-                add_line()
-            section = stripped[1:-1].strip()
-        elif section == "options" and re.match(r"workers\s*[=:]", stripped):
-            if not written:
-                add_line()
+        name = section_name(line)
+        if name is not None:
+            section = name
+            result.append(line)
+            if section == "options" and not seen_options:
+                seen_options = True
+                if not has_workers:
+                    append_entry()
             continue
+        if worker_re.match(line.strip()):
+            if section is None:
+                # Repair files previously written with workers before any section.
+                continue
+            if section == "options":
+                if not written:
+                    ending_match = re.search(r"[\r\n]+$", line)
+                    ending = ending_match.group(0) if ending_match else ""
+                    indent = line[: len(line) - len(line.lstrip())]
+                    result.append(f"{indent}workers = {workers}{ending}")
+                    written = True
+                continue
         result.append(line)
-    if not written:
-        if not any(line.strip() == "[options]" for line in lines):
-            if result and not result[-1].endswith("\n"):
-                result[-1] += "\n"
-            result.append("[options]\n")
-        add_line()
+
+    if not seen_options:
+        if result and not result[-1].endswith(("\n", "\r")):
+            result[-1] += newline
+        result.append(f"[options]{newline}")
+        append_entry()
     return "".join(result)
 
 

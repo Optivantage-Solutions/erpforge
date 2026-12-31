@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import configparser
 from pathlib import Path
 
 import pytest
@@ -377,3 +378,126 @@ def test_rerender_preserves_previously_rendered_workers(tmp_path):
     second = _write_manifest(tmp_path, [{"name": "demo-alpha", "domain": "alpha.example.com"}])
     assert _cli(root, second, "render", False) == 0
     assert "--workers=2" in (root / "tenants/demo-alpha/docker-compose.yml").read_text()
+
+
+@pytest.mark.parametrize(
+    "original, expected",
+    [
+        pytest.param(
+            "[options]\ndb_name = demo\nworkers = 2\nproxy_mode = True\n",
+            "[options]\ndb_name = demo\nworkers = 2\nproxy_mode = True\n",
+            id="existing-workers",
+        ),
+        pytest.param(
+            "[options]\ndb_name = demo\nworkers : 2",
+            "[options]\ndb_name = demo\nworkers = 2",
+            id="existing-workers-no-final-newline",
+        ),
+        pytest.param(
+            "[options]\ndb_name = demo\nproxy_mode = True\n",
+            "[options]\nworkers = 2\ndb_name = demo\nproxy_mode = True\n",
+            id="missing-workers",
+        ),
+        pytest.param(
+            "[options]",
+            "[options]\nworkers = 2\n",
+            id="only-options-header",
+        ),
+        pytest.param(
+            "; comment\n# workers = 9\n\n[other]\nworkers = 7\n\n[options]\ndb_name = demo\n",
+            "; comment\n# workers = 9\n\n[other]\nworkers = 7\n\n[options]\nworkers = 2\ndb_name = demo\n",
+            id="comments-and-section-before-options",
+        ),
+        pytest.param(
+            "# comment\n[other]\nworkers = 7\n[options]\ndb_name = demo\nworkers = 2\n[after]\nworkers = 8\n",
+            "# comment\n[other]\nworkers = 7\n[options]\ndb_name = demo\nworkers = 2\n[after]\nworkers = 8\n",
+            id="existing-workers-between-other-sections",
+        ),
+        pytest.param(
+            "",
+            "[options]\nworkers = 2\n",
+            id="empty-file",
+        ),
+        pytest.param(
+            "# comment\n[other]\nworkers = 7",
+            "# comment\n[other]\nworkers = 7\n[options]\nworkers = 2\n",
+            id="missing-options-section",
+        ),
+        pytest.param(
+            "workers = 2\n; comment\n[options]\ndb_name = demo\n",
+            "; comment\n[options]\nworkers = 2\ndb_name = demo\n",
+            id="repair-workers-before-section",
+        ),
+        pytest.param(
+            "workers = 2\n[options]\ndb_name = demo\nworkers = 2\n",
+            "[options]\ndb_name = demo\nworkers = 2\n",
+            id="repair-duplicate-workers-before-section",
+        ),
+        pytest.param(
+            "workers = 2\n[other]\nvalue = kept\n",
+            "[other]\nvalue = kept\n[options]\nworkers = 2\n",
+            id="repair-workers-without-options-section",
+        ),
+        pytest.param(
+            "; comment\r\n[options]\r\ndb_name = demo\r\n",
+            "; comment\r\n[options]\r\nworkers = 2\r\ndb_name = demo\r\n",
+            id="crlf",
+        ),
+    ],
+)
+def test_repeated_renders_keep_workers_inside_options(tmp_path, original, expected):
+    from shared_tenant.render import _config_with_workers
+
+    content = original
+    for index in range(3):
+        value = 2 if index < 2 else 0
+        content = _config_with_workers(content, value)
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(content)
+        assert parser["options"]["workers"] == str(value)
+        wanted = expected
+        if value == 0:
+            before, after = expected.split("[options]", 1)
+            wanted = before + "[options]" + after.replace("workers = 2", "workers = 0", 1)
+        assert content == wanted
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        "[options]\ndb_name = demo\nworkers = 2\n",
+        "[options]\ndb_name = demo\n",
+        "# comment\n[other]\nworkers = 7\n[options]\ndb_name = demo\n",
+        "[other]\nworkers = 7\n",
+        "workers = 2\n[options]\ndb_name = demo\n",
+    ],
+)
+def test_cli_repeated_renders_persist_parseable_config(tmp_path, original):
+    root = _shared_root(tmp_path)
+    _legacy_tenant(root, None, ["odoo", "--workers=2"])
+    conf = root / "tenants/demo-alpha/odoo.conf"
+    conf.write_text(original, encoding="utf-8")
+    manifest = _write_manifest(
+        tmp_path, [{"name": "demo-alpha", "domain": "alpha.example.com"}]
+    )
+    previous = None
+    for _ in range(3):
+        assert _cli(root, manifest, "render", False) == 0
+        rendered = conf.read_text(encoding="utf-8")
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(rendered)
+        assert parser.getint("options", "workers") == 2
+        if parser.has_section("other"):
+            assert parser.getint("other", "workers") == 7
+        if previous is not None:
+            assert rendered == previous
+        previous = rendered
+
+    zero = _write_manifest(
+        tmp_path, [{"name": "demo-alpha", "domain": "alpha.example.com", "workers": 0}]
+    )
+    for _ in range(2):
+        assert _cli(root, zero, "render", False) == 0
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read_string(conf.read_text(encoding="utf-8"))
+        assert parser.getint("options", "workers") == 0
