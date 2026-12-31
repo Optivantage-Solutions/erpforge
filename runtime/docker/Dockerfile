@@ -136,7 +136,7 @@ RUN python3 -m venv /opt/erp/venv \
 
 COPY --chown=erp:erp odoo.conf /etc/erp/odoo.conf
 COPY --chown=erp:erp entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh && mkdir -p /run/erpforge && chown erp /run/erpforge
 
 ENV PATH="/opt/erp/venv/bin:${PATH}" \
     ADDONS_PATH="/opt/erp/src/odoo/addons,/opt/erp/auto/addons,/opt/erp/custom/src/private,/mnt/extra-addons"
@@ -168,7 +168,8 @@ RUN apt-get update \
 COPY odoo.conf /etc/erp/odoo.conf
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh \
-    && mkdir -p /opt/erp/src/odoo /opt/erp/auto/addons /opt/erp/custom/src/private /var/lib/erp /var/log/erp \
+    && mkdir -p /opt/erp/src/odoo /opt/erp/auto/addons /opt/erp/custom/src/private /var/lib/erp /var/log/erp /run/erpforge \
+    && chown odoo /run/erpforge \
     && if [ -d /usr/lib/python3/dist-packages/odoo ]; then \
          ln -sfn /usr/lib/python3/dist-packages/odoo /opt/erp/src/odoo/odoo 2>/dev/null || true; \
        fi

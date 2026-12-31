@@ -1,12 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
 # Caddy auto-TLS reverse proxy for the single-host Community runtime.
 # Local compose and AWS bootstrap both export ERP_DOMAIN (see .env / bootstrap-host.sh).
+# Single-host Compose passes Caddy the effective workers from Odoo at startup.
+# Recreate both services after changing the worker count.
 
 {$ERP_DOMAIN:localhost} {
 	encode gzip zstd
 
-	# Longpolling / websocket (gevent)
+	# Websockets and longpolling: gevent port when ODOO_WORKERS > 0,
+	# otherwise the main HTTP port (ODOO_WORKERS = 0 or unset).
+	@websocket_gevent {
+		path /websocket*
+		expression int('{$ODOO_WORKERS:0}') > 0
+	}
+	handle @websocket_gevent {
+		reverse_proxy erp:8072 {
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
 	handle /websocket* {
+		reverse_proxy erp:8069 {
+			header_up Host {host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	@longpolling_gevent {
+		path /longpolling*
+		expression int('{$ODOO_WORKERS:0}') > 0
+	}
+	handle @longpolling_gevent {
 		reverse_proxy erp:8072 {
 			header_up Host {host}
 			header_up X-Forwarded-For {remote_host}
@@ -17,7 +48,7 @@
 	}
 
 	handle /longpolling* {
-		reverse_proxy erp:8072 {
+		reverse_proxy erp:8069 {
 			header_up Host {host}
 			header_up X-Forwarded-For {remote_host}
 			header_up X-Forwarded-Proto {scheme}

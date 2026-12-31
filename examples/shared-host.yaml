@@ -20,6 +20,9 @@ spec:
     - name: demo-alpha
       domain: alpha.shared.example.com
       odoo_version: "18.0"
+      # Omit to preserve an existing tenant's worker count; only new tenants default to 0.
+      # Set 0 explicitly to switch to a single process. Caddy routes follow this value.
+      workers: 0
     - name: demo-beta
       domain: beta.shared.example.com
       odoo_version: "18.0"

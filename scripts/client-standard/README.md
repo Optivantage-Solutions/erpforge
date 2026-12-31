@@ -10,7 +10,7 @@ template. Keep real configs outside the repository.
 | `client_standard.py` | Validates a config and builds the script piped into `odoo shell` (`seed`, `audit`, `check`). |
 | `odoo_seed.py` | Seed logic. Dry run by default, read-only. Fills only empty values, never overwrites, never sends mail. |
 | `odoo_audit.py` | Read-only database audit, one PASS/FAIL line per check. |
-| `host_audit.sh` | Read-only host and public checks: `odoo.conf`, Caddy block, daily backup, HTTPS, redirect, database manager, login page. |
+| `host_audit.sh` | Read-only host and public checks: `odoo.conf`, Caddy block, daily backup, HTTPS, redirect, database manager, websocket upgrade and routing, runtime worker count, login page. |
 | `client_config.py` | Config loader. Rejects secret-looking keys and embeds logo and photo files. |
 
 Requires Python 3 with PyYAML on the machine that builds the script. The

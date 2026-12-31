@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"render", "add"}:
             # Always rebuild the full plan (including caddy override) so edge
             # stays attached to every tenant network.
-            plan = render_tenant_files(host, templates_dir=templates)
+            plan = render_tenant_files(host, templates_dir=templates, root=root)
             if args.tenant:
                 # Ensure the requested tenant exists before applying.
                 names = {t.name for t in host.tenants}
