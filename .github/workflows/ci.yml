@@ -229,6 +229,27 @@ jobs:
           erpforge --help >/dev/null
           erpforge-mcp --list-tools | grep -q erp_shell
 
+  client-standard:
+    name: Client standard scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install and run offline tests
+        run: |
+          set -euo pipefail
+          pip install --quiet "PyYAML==6.0.3"
+          python3 -m unittest discover -s scripts/client-standard -p 'test_*.py' -v
+          bash -n scripts/client-standard/host_audit.sh
+          shellcheck -x scripts/client-standard/host_audit.sh
+          python3 scripts/client-standard/check_no_client_configs.py
+
   shared-tenant:
     name: Shared-host tenant renderer pytest + ruff
     runs-on: ubuntu-latest

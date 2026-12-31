@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: Apache-2.0
+# Neutral example of a per-client config for scripts/client-standard/.
+# Copy it to a private location outside this repository, fill in the client's
+# values, and never commit the filled-in copy. Never put secrets here:
+# passwords, client secrets, API keys and tokens are rejected.
+#
+# Image paths are relative to this file.
+
+client:
+  slug: example-client            # short lowercase id, used for folders and backup names
+  domain: app.example.com         # public host name of this Odoo
+  database: example_prod          # database name; the scripts refuse to run on another database
+
+company:
+  display_name: Example Client    # friendly name, used on the sign-in page and in welcome text
+  legal_name: Example Client LLC  # legal name, used as the company name on records and official documents
+  logo: ""                        # PNG of the company logo; empty leaves the logo alone
+  street: 100 Example Street
+  street2: Suite 1
+  city: Example City
+  state: NJ                       # state code
+  zip: "00000"
+  country: US                     # country code
+  phone: "+1 555-0100"
+  email: office@example.com       # company record only; not shown on the sign-in page
+  website: https://www.example.com
+  timezone: America/New_York
+  currency: USD
+  date_format: "%m/%d/%Y"
+
+signin:
+  display_name: ""                # empty uses company.display_name
+  logo: ""                        # empty uses the company logo
+  description: Example Client helps its customers with example services.
+  homepage: ""                    # empty uses the company website
+  support_contact: ""             # empty uses the sign-in module's default support contact
+  welcome_headline: ""            # empty shows "Welcome to {display name}"
+  brand_color: "#1f3a5f"          # hex color for the sign-in button and accents
+
+admin_user:
+  login: admin@example.com        # the operator administrator; login and email are the same
+  name: Example Admin
+  title: ""                       # optional job title
+  photo: ""                       # optional headshot, square PNG or JPEG
+
+entra:
+  tenant_id: 00000000-0000-0000-0000-000000000000
+  client_id: 00000000-0000-0000-0000-000000000000
+  client_secret_expires: "2030-01-01"   # the secret itself is stored in the secret store, never here
+
+standard:
+  entra_sso_version: "20.0.1.5.1"  # minimum erpforge_entra_sso version the audit accepts

@@ -83,3 +83,18 @@ Thumbs.db
 runtime/docker/data/
 runtime/docker/filestore/
 *.log
+
+# Per-client configs hold client details and stay outside the repository.
+# Only the neutral example is committed.
+scripts/client-standard/clients/
+scripts/client-standard/*-client.yaml
+scripts/client-standard/*-client.yml
+scripts/client-standard/*.local.yaml
+!scripts/client-standard/example-client.yaml
+**/*client*.yaml
+**/*client*.yml
+**/*client*.json
+**/configs/
+**/clients/
+**/scripts/client-standard/*.local.yml
+!scripts/client-standard/example-client.yaml
