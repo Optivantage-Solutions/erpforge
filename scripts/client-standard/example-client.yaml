@@ -50,3 +50,4 @@ entra:
 
 standard:
   entra_sso_version: "20.0.1.5.1"  # minimum erpforge_entra_sso version the audit accepts
+  # products_app: disabled      # optional opt-out; default required when Sales or Inventory is installed

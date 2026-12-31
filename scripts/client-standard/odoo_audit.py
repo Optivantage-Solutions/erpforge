@@ -202,6 +202,26 @@ elif version_tuple(sso_version) >= version_tuple(standard_version):
 else:
     check("module.erpforge_entra_sso", "FAIL", "%s is older than standard %s" % (sso_version, standard_version))
 
+products_setting = text(cfg("standard.products_app")) or "required"
+needs_products = any(module_state(name)[0] == "installed" for name in ("sale", "sale_management", "stock"))
+products_state, products_version = module_state("erpforge_products_app")
+if products_setting == "disabled":
+    check("module.erpforge_products_app", "INFO", "disabled for this client")
+elif products_setting != "required":
+    check("module.erpforge_products_app", "FAIL", "standard.products_app must be required or disabled")
+elif not needs_products:
+    check("module.erpforge_products_app", "INFO", "neither Sales nor Inventory is installed")
+elif products_state != "installed":
+    check("module.erpforge_products_app", "FAIL", "state %s" % products_state)
+elif version_tuple(products_version) < version_tuple("20.0.1.0.0"):
+    check("module.erpforge_products_app", "FAIL", "%s is older than 20.0.1.0.0" % products_version)
+else:
+    check("module.erpforge_products_app", "PASS", products_version)
+    if module_state("erpforge_showroom_catalog")[0] == "installed":
+        bridge_state, _ = module_state("erpforge_products_app_showroom")
+        check("module.erpforge_products_app_showroom", "PASS" if bridge_state == "installed" else "FAIL",
+              "state %s" % bridge_state)
+
 ldap_state, _ = module_state("auth_ldap")
 check("module.auth_ldap_absent", "PASS" if ldap_state != "installed" else "FAIL",
       "auth_ldap %s (it would bypass strict Microsoft-only sign-in)" % ldap_state)
