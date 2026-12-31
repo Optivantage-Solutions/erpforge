@@ -70,6 +70,10 @@ public beta; unchecked items below are tracked toward `v1.0.0`.
 - [ ] Tag stable release `v1.0.0` once the remaining items are complete
 - [ ] Announce install path: `pip install erpforge` / clone URL / tofu modules
 
+## Module release procedure
+
+- [x] Document the [module release procedure](module-releases.md) and add a pre-upgrade check. On December 30, 2026, `erpforge_entra_sso` 1.6.2 code was on disk before the `homecare_*` upgrade, and the shared registry load hit the missing `entra_home_greeting` column. Upgrade module by module in order: put each module's new code on disk only for its own upgrade step, or upgrade every module whose code changed in one `-u` run.
+
 ## 8. Post-public watch
 
 - [ ] Monitor issues for secret-scan false positives and trademark complaints
