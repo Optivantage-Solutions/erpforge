@@ -48,6 +48,19 @@ from that fallback.
 - [ ] Site block serves HTTPS with an automatically renewed certificate.
 - [ ] Plain HTTP redirects to HTTPS.
 - [ ] `/web/database` and `/web/database/*` are blocked with a `handle` block placed before the catch-all proxy. A bare `respond` can be ordered after the catch-all and never run.
+- [ ] Websockets: route `/websocket*` and `/longpolling*` with Caddy `reverse_proxy`, before the catch-all. When `workers` is greater than 0, send them to `gevent_port` (default 8072). When `workers = 0` (the Odoo default if unset), Odoo does not start a gevent process, so send them to the main HTTP port (default 8069). Caddy handles the upgrade automatically. Recheck this route whenever the worker count changes.
+- [ ] A websocket upgrade to `https://<domain>/websocket` returns **101 Switching Protocols**. Include `Origin: https://<domain>`, because Odoo rejects upgrades without it. A failed upgrade shows users "Real-time connection lost". Run:
+
+  ```bash
+  curl --http1.1 --max-time 5 -i \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' \
+    -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+    -H 'Origin: https://<domain>' https://<domain>/websocket
+  ```
+
+  The first response line must be `HTTP/1.1 101`. Curl may exit with a timeout afterwards because the websocket stays open; the status line is what matters.
+
 - [ ] Reload the proxy gracefully instead of restarting it when other sites share it.
 
 ## 3. Backups
@@ -148,7 +161,7 @@ scripts/client-standard/host_audit.sh --domain <domain> --database <database> \
 ```
 
 - [ ] Every database check passes: module versions, sign-in security, URL, users, company data, administrator photo, mail.
-- [ ] Every host and public check passes: config, Caddy block, daily backup, HTTPS, redirect, database manager blocked, Microsoft-only login page.
+- [ ] Every host and public check passes: config, Caddy block, daily backup, HTTPS, redirect, database manager blocked, Microsoft-only login page, websocket upgrade returns 101.
 - [ ] Administrator can sign in with Microsoft (owner or client confirms).
 
 ## Drift

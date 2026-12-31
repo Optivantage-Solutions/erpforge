@@ -101,6 +101,44 @@ for path in /web/database /web/database/manager /web/database/selector; do
   esac
 done
 
+# Odoo requires an Origin header for websocket upgrades. Close the probe as soon
+# as the response headers arrive, because a successful websocket stays open.
+ws_headers="$(mktemp)"
+ws_pid=""
+cleanup_websocket() {
+  if [ -n "$ws_pid" ]; then
+    kill "$ws_pid" 2>/dev/null || true
+    wait "$ws_pid" 2>/dev/null || true
+    ws_pid=""
+  fi
+  rm -f "$ws_headers"
+}
+trap cleanup_websocket EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+curl -s --http1.1 --max-time 10 -D "$ws_headers" -o /dev/null \
+  -H 'Connection: Upgrade' \
+  -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' \
+  -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  -H "Origin: https://$DOMAIN" \
+  "https://$DOMAIN/websocket" >/dev/null 2>&1 &
+ws_pid=$!
+for ((ws_i=0; ws_i<110; ws_i++)); do
+  if awk '/^\r?$/ { found=1 } END { exit !found }' "$ws_headers"; then break; fi
+  kill -0 "$ws_pid" 2>/dev/null || break
+  sleep 0.1
+done
+ws_code="$(awk 'toupper($1) ~ /^HTTP\// { code=$2 } END { print code }' "$ws_headers")"
+cleanup_websocket
+trap - EXIT INT TERM
+if [ "$ws_code" = "101" ]; then
+  report public.websocket PASS "websocket upgrade returned 101"
+else
+  [ -n "$ws_code" ] || ws_code="no response"
+  report public.websocket FAIL "websocket upgrade returned $ws_code, expected 101; check /websocket* routing (workers > 0: gevent port, workers = 0: main HTTP port)"
+fi
+
 page="$(curl -s --max-time 20 "https://$DOMAIN/web/login" || true)"
 if printf '%s' "$page" | tr '\n' ' ' | grep -Eiq "<a[[:space:]][^>]*href[[:space:]]*=[[:space:]]*[\"']([^\"']*)/auth_entra/login([?/#][^\"']*)?[\"']"; then
   report public.login_microsoft PASS "login page links to /auth_entra/login"

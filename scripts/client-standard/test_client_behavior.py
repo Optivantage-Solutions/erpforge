@@ -366,5 +366,64 @@ class HostAuditTests(unittest.TestCase):
         self.assertEqual(self.check_page("<p>/auth_entra/login</p>")[0], "FAIL")
 
 
+class WebsocketAuditTests(unittest.TestCase):
+    def run_audit(self, status):
+        fake = """#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write(json.dumps(args) + "\\n")
+if "-D" in args:
+    status = os.environ["FAKE_WS_STATUS"]
+    if not status:
+        sys.exit(7)
+    with open(args[args.index("-D") + 1], "w", newline="") as f:
+        f.write("HTTP/1.1 " + status + " Test\\r\\nConnection: Upgrade\\r\\n\\r\\n")
+    if status == "101":
+        time.sleep(20)
+elif "-w" in args:
+    print("200")
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "args"
+            curl = Path(tmp) / "curl"
+            curl.write_text(fake)
+            curl.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                       FAKE_LOG=str(log), FAKE_WS_STATUS=status)
+            out = subprocess.run(
+                ["bash", str(HERE / "host_audit.sh"), "--domain", "app.example.com"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stderr, "")
+        row = next((line for line in out.stdout.splitlines()
+                    if line.startswith("CHECK|public.websocket|")), None)
+        return row, next(call for call in calls if "-D" in call)
+
+    def test_websocket_upgrade_passes(self):
+        row, args = self.run_audit("101")
+        self.assertEqual(row, "CHECK|public.websocket|PASS|websocket upgrade returned 101")
+        for expected in ("--http1.1", "Connection: Upgrade", "Upgrade: websocket",
+                         "Sec-WebSocket-Version: 13", "Origin: https://app.example.com",
+                         "https://app.example.com/websocket"):
+            self.assertIn(expected, args)
+
+    def test_websocket_failure(self):
+        for status in ("200", "302", "400", "502"):
+            with self.subTest(status=status):
+                row, _ = self.run_audit(status)
+                self.assertIsNotNone(row)
+                self.assertIn("|FAIL|", row)
+                self.assertIn(f"returned {status},", row)
+
+    def test_websocket_unreachable(self):
+        row, _ = self.run_audit("")
+        self.assertIsNotNone(row)
+        self.assertIn("|FAIL|", row)
+        self.assertIn("no response", row)
+
+
 if __name__ == "__main__":
     unittest.main()
