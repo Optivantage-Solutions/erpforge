@@ -3,14 +3,35 @@
 
 from __future__ import annotations
 
+import json
 import os
+import signal
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ephemeral-staging.sh"
+
+
+DOCKER_MOCK = (SCRIPT.parent / "tests" / "staging_mock_docker.txt").read_text(encoding="utf-8")
+
+IPTABLES_MOCK = (SCRIPT.parent / "tests" / "staging_mock_iptables.txt").read_text(encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _stop_test_watchdogs(tmp_path):
+    yield
+    for f in tmp_path.rglob("firewall-watch.pid"):
+        try:
+            pid = int(f.read_text().strip())
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+            if b"_firewall-watch" in cmdline:
+                os.killpg(pid, signal.SIGTERM)
+        except (FileNotFoundError, ProcessLookupError, ValueError):
+            pass
 
 
 def _write_exec(path: Path, body: str) -> None:
@@ -222,6 +243,10 @@ STAGING_LOCK_FILE={tmp_path}/staging.lock
 """,
         encoding="utf-8",
     )
+    (bin_dir / "docker").rename(bin_dir / "docker-base")
+    for name, body in (("docker", DOCKER_MOCK), ("iptables", IPTABLES_MOCK)):
+        _write_exec(bin_dir / name, body.replace("__STATE__", repr(str(state_dir))))
+
     env = dict(os.environ)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     env["ERPFORGE_STAGING_CONF"] = str(conf)
@@ -344,7 +369,8 @@ def test_mocked_up_creates_ipv6_off_network_and_applies_firewall_before_any_cont
 
     # SQL checks: PUBLIC CONNECT revoked, has_database_privilege verified, RDS non-superuser GRANT->ALTER OWNER->REVOKE
     sql_log = (state_dir / "sql.log").read_text(encoding="utf-8")
-    assert "REVOKE CONNECT, TEMP ON DATABASE" in sql_log
+    assert "REVOKE CONNECT, TEMP ON DATABASE" not in sql_log
+    assert "FROM PUBLIC" in sql_log  # only the new staging database itself
     assert "has_database_privilege('acme_staging_ephemeral_user'" in sql_log
     assert "GRANT %I TO %I', 'acme_staging_ephemeral_user', current_user" in sql_log
     assert "REVOKE %I FROM %I', 'acme_staging_ephemeral_user', current_user" in sql_log
@@ -400,6 +426,160 @@ def test_failed_up_automatically_cleans_up_unneutralized_artifacts(tmp_path):
     assert not (stg_root / "filestore" / "acme_staging_ephemeral").exists()
     assert not (state_dir / "db_exists").exists()
     assert not (state_dir / "role_exists").exists()
+
+
+def _run(env, *args):
+    return subprocess.run(["bash", str(SCRIPT), *args], check=False, env=env, capture_output=True, text=True, timeout=30)
+
+
+def _fw(state_dir):
+    return json.loads((state_dir / "fw.json").read_text())
+
+
+def _remove_rules(state_dir, chain, text=""):
+    fw = _fw(state_dir)
+    fw[chain] = [r for r in fw[chain] if text and text not in r]
+    (state_dir / "fw.json").write_text(json.dumps(fw))
+
+
+def test_up_only_checks_permissions_and_refuses_before_changing_anything(tmp_path):
+    env, conf, state, root, _, _ = _setup_mock_env(tmp_path)
+    (state / "public_connect").touch()
+    with conf.open("a") as f:
+        f.write("STAGING_REVOKE_PUBLIC_CONNECT=1\n")  # legacy setting must not enable changes
+    (state / "container_exists").touch()
+    (state / "db_exists").touch()
+    res = _run(env, "up")
+    assert res.returncode != 0
+    assert "lockdown-db --confirm-approved-lockdown" in res.stderr
+    events = (state / "events.log").read_text()
+    assert "docker rm" not in events
+    assert "pg_dump" not in events
+    assert (state / "container_exists").exists()
+    assert "REVOKE CONNECT" not in (state / "sql.log").read_text()
+    assert not (root / "ephemeral").exists()
+
+
+def test_lockdown_requires_explicit_flag_and_supports_dry_run(tmp_path):
+    env, _, state, _, _, _ = _setup_mock_env(tmp_path)
+    (state / "public_connect").touch()
+    for args in [("lockdown-db",), ("lockdown-db", "--yes"), ("lockdown-db", "--confirm-approved-lockdown", "extra")]:
+        res = _run(env, *args)
+        assert res.returncode == 2
+    dry = _run(env, "lockdown-db", "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert "REVOKE CONNECT, TEMP ON DATABASE" in dry.stdout
+    assert dry.stdout.index("GRANT CONNECT ON DATABASE") < dry.stdout.index("REVOKE CONNECT, TEMP ON DATABASE")
+    assert (state / "public_connect").exists()
+    assert not (state / "sql.log").exists()
+
+    applied = _run(env, "lockdown-db", "--confirm-approved-lockdown")
+    assert applied.returncode == 0, applied.stderr
+    assert not (state / "public_connect").exists()
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+
+
+def test_caddy_is_attached_after_firewall_with_alias_and_detached_on_down(tmp_path):
+    env, _, state, _, _, _ = _setup_mock_env(tmp_path)
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+    events = (state / "events.log").read_text().splitlines()
+    main = next(e for e in events if e.startswith("docker run -d"))
+    assert "--network erpforge-staging-net" in main
+    assert "--network-alias staging-erp" in main
+    attach = next(e for e in events if e.startswith("docker network connect"))
+    assert attach == "docker network connect --ip 172.30.240.254 erpforge-staging-net erpforge-caddy-1"
+    first_run = next(i for i, e in enumerate(events) if e.startswith("docker run "))
+    for port in (8069, 8072):
+        rule = next(i for i, e in enumerate(events) if e.startswith("iptables -A ERPFORGE_STG_EGRESS -s 172.30.240.254/32") and f"--dport {port} -j ACCEPT" in e)
+        assert rule < first_run
+    assert events.index(main) < events.index(attach)
+    assert (state / "caddy_attached").exists()
+
+    down = _run(env, "down")
+    assert down.returncode == 0, down.stdout + down.stderr
+    assert not (state / "caddy_attached").exists()
+    events = (state / "events.log").read_text().splitlines()
+    removed = max(i for i, e in enumerate(events) if e == "docker rm -f erpforge-staging-ephemeral")
+    detached = next(i for i, e in enumerate(events) if e.startswith("docker network disconnect"))
+    assert removed < detached
+
+
+def test_neutralization_writes_translated_footer_and_disables_outbound_integrations(tmp_path):
+    env, _, state, _, _, _ = _setup_mock_env(tmp_path)
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+    sql = (state / "sql.log").read_text()
+    assert "report_footer = jsonb_build_object('en_US', 'STAGING — NOT LIVE')" in sql
+    assert "UPDATE ir_act_server SET webhook_url='neutralization - disable webhook' WHERE state='webhook';" in sql
+    assert "DELETE FROM mail_push;" in sql
+    assert "DELETE FROM mail_push_device;" in sql
+    assert "UPDATE iap_account SET account_token='dummy_value+disabled';" in sql
+
+
+def test_status_reports_firewall_rules(tmp_path):
+    env, _, state, _, _, _ = _setup_mock_env(tmp_path)
+    idle = _run(env, "status")
+    assert idle.returncode == 0, idle.stdout + idle.stderr
+    assert "firewall=inactive" in idle.stdout
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+    status = _run(env, "status")
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert "firewall=ok" in status.stdout
+    assert "firewall_watchdog=running" in status.stdout
+    assert "-A DOCKER-USER -s 172.30.240.0/24 -j ERPFORGE_STG_EGRESS" in status.stdout
+    assert "-A INPUT -i br-ef-stg -j ERPFORGE_STG_INPUT" in status.stdout
+    assert not (state / "container_stopped").exists()
+
+
+@pytest.mark.parametrize("chain,text", [
+    ("DOCKER-USER", "ERPFORGE_STG_EGRESS"),
+    ("INPUT", "ERPFORGE_STG_INPUT"),
+    ("ERPFORGE_STG_EGRESS", "-A ERPFORGE_STG_EGRESS -j DROP"),
+    ("ERPFORGE_STG_INPUT", "-A ERPFORGE_STG_INPUT -j DROP"),
+    ("FORWARD", "DOCKER-USER"),
+])
+def test_status_stops_staging_when_firewall_rule_is_missing(tmp_path, chain, text):
+    env, _, state, root, _, _ = _setup_mock_env(tmp_path)
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+    fw = _fw(state)
+    fw[chain] = [r for r in fw[chain] if text not in r]
+    (state / "fw.json").write_text(json.dumps(fw))
+    status = _run(env, "status")
+    assert status.returncode != 0
+    assert "firewall=missing" in status.stdout
+    assert "running=false" in status.stdout
+    assert (state / "container_stopped").exists()
+    assert (root / "ephemeral").exists()  # retain data for investigation
+
+
+def test_watchdog_periodically_stops_unprotected_staging_and_down_stops_watchdog(tmp_path):
+    env, conf, state, root, _, _ = _setup_mock_env(tmp_path)
+    with conf.open("a") as f:
+        f.write("STAGING_FIREWALL_CHECK_INTERVAL=1\n")
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+    pidfile = root / "ephemeral" / "firewall-watch.pid"
+    pid = int(pidfile.read_text())
+    _remove_rules(state, "INPUT")
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (state / "container_stopped").exists():
+        time.sleep(0.1)
+    assert (state / "container_stopped").exists()
+
+    down = _run(env, "down")
+    assert down.returncode == 0, down.stdout + down.stderr
+    assert not Path(f"/proc/{pid}").exists() or Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z"
+
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+    pid = int(pidfile.read_text())
+    down = _run(env, "down")
+    assert down.returncode == 0, down.stdout + down.stderr
+    assert not Path(f"/proc/{pid}").exists() or Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z"
 
 
 def test_teardown_fails_when_database_still_exists(tmp_path):

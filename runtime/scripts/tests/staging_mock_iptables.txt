@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+import fcntl
+import json
+import sys
+from pathlib import Path
+
+state=Path(__STATE__)
+a=sys.argv[1:]
+with (state/"fw.lock").open("w") as lock:
+ fcntl.flock(lock,fcntl.LOCK_EX)
+ f=state/"fw.json"
+ chains=json.loads(f.read_text()) if f.exists() else {"FORWARD":["-A FORWARD -j DOCKER-USER"],"DOCKER-USER":["-A DOCKER-USER -j RETURN"],"INPUT":[]}
+ with (state/"events.log").open("a") as e: e.write("iptables "+" ".join(a)+"\n")
+ with (state/"iptables.log").open("a") as e: e.write(" ".join(a)+"\n")
+ op=a[0]; chain=a[1] if len(a)>1 else ""
+ rc=0
+ if op=="-S":
+  if chain in chains:
+   if chain not in ("FORWARD","INPUT"): print("-N "+chain)
+   else: print("-P "+chain+" ACCEPT")
+   for r in chains[chain]: print(r)
+  else: rc=1
+ elif op=="-N":
+  if chain in chains: rc=1
+  else: chains[chain]=[]
+ elif chain not in chains: rc=1
+ elif op=="-A": chains[chain].append(" ".join(["-A",chain]+a[2:]))
+ elif op=="-I":
+  rest=a[2:]; pos=1
+  if rest and rest[0].isdigit(): pos=int(rest.pop(0))
+  chains[chain].insert(pos-1," ".join(["-A",chain]+rest))
+ elif op=="-D":
+  r=" ".join(["-A",chain]+a[2:])
+  if r in chains[chain]: chains[chain].remove(r)
+  else: rc=1
+ elif op=="-C":
+  rc=0 if " ".join(["-A",chain]+a[2:]) in chains[chain] else 1
+ elif op=="-F": chains[chain]=[]
+ elif op=="-X":
+  if any(r.endswith(" -j "+chain) for rs in chains.values() for r in rs): rc=1
+  else: del chains[chain]
+ f.write_text(json.dumps(chains))
+ for name,parent,target in [("fw_egress_active","DOCKER-USER","ERPFORGE_STG_EGRESS"),("fw_input_active","INPUT","ERPFORGE_STG_INPUT")]:
+  p=state/name
+  if any(r.endswith(" -j "+target) for r in chains.get(parent,[])): p.touch()
+  else: p.unlink(missing_ok=True)
+ sys.exit(rc)

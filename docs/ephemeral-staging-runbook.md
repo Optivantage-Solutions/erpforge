@@ -8,7 +8,7 @@ Use a permanent staging URL (for example `https://staging.<client-domain>`) back
 
 1. **DNS**: Add an `A` record for `staging.<client-domain>` pointing to the host's public IP (TTL 300s). Caddy automatically issues a Let's Encrypt certificate once DNS resolves.
 2. **Microsoft Entra ID**: Add `https://staging.<client-domain>/auth_entra/callback` (Web Redirect URI) to the client's Entra app registration (and optionally `https://staging.<client-domain>/auth_entra/backchannel_logout`).
-3. **Caddy**: Add a site block for `staging.<client-domain>` that proxies to `127.0.0.1:8179` (the staging container's loopback-bound port, keeping staging off the live Docker network), blocks `/web/database*`, sends `X-Robots-Tag: noindex, nofollow, noarchive`, serves `/robots.txt` disallowing all crawlers, and uses `handle_errors` (502/503/504) to render an offline placeholder page when no staging copy is running.
+3. **Caddy**: Add a site block for `staging.<client-domain>` that proxies normal requests to `staging-erp:8069` and `/websocket*` and `/longpolling*` to `staging-erp:8072`, blocks `/web/database*`, sends `X-Robots-Tag: noindex, nofollow, noarchive`, serves `/robots.txt` disallowing all crawlers, and uses `handle_errors` (502/503/504) to render an offline placeholder page when no staging copy is running. The script attaches the running Caddy container (`STAGING_CADDY_CONTAINER`, default `erpforge-caddy-1`) to the dedicated staging network after the firewall is in place, and gives the staging container the `staging-erp` alias (`STAGING_ALIAS`). Caddy stays on its existing networks and is not restarted. Do not point Caddy at the container's loopback address `127.0.0.1:8179`.
 4. **Config**: Create `/opt/erpforge/staging.env` with:
    - `PROD_DB`, `STAGING_DOMAIN`, `STAGING_DB` (must contain `staging`, lowercase alphanumeric/underscore only)
    - `STAGING_ROOT=/opt/erpforge-staging` (must not equal, sit inside, or be a parent of `/opt/erpforge` or `/opt/erpforge/filestore`)
@@ -22,9 +22,28 @@ Use a permanent staging URL (for example `https://staging.<client-domain>`) back
 - **Dedicated IPv6-disabled network & pre-start subnet firewall (no host-wide IMDS change):** Live production containers on AWS may rely on the EC2 instance role via IMDS (for example S3 attachments), so the script does **not** change host-wide IMDS hop limits. Instead, it creates a dedicated Docker bridge network (`erpforge-staging-net`, `--ipv6=false`, `enable_icc=false`) and installs subnet-scoped `iptables` rules **before any staging container starts** (covering both the module-upgrade container and the main container):
   - `DOCKER-USER` -> `ERPFORGE_STG_EGRESS`: drops `169.254.169.254` / `169.254.170.2`, allows DNS only to the intended resolver IP(s), allows TCP to the configured PostgreSQL host:port, allows HTTPS (443) only to resolved Microsoft Entra sign-in IPs (failing closed), and drops all other egress.
   - `INPUT` -> `ERPFORGE_STG_INPUT`: blocks all new connections from the staging bridge/subnet to the host (bridge gateway, SSH, host services).
-- **Dedicated least-privilege DB role (RDS non-superuser safe):** Staging receives a freshly generated role (`STAGING_DB_ROLE`) with a random password. The script revokes `CONNECT, TEMP` from `PUBLIC` on non-staging databases, explicitly grants `CONNECT` to legitimate roles, verifies with `has_database_privilege()` that the staging role cannot connect to `PROD_DB` or any other non-staging database, and transfers staging DB/object ownership via `GRANT <role> TO current_user` -> `ALTER ... OWNER` -> `REVOKE <role> FROM current_user` so it works with AWS RDS `rds_superuser` admins.
+- **Caddy routing:** Caddy receives a reserved address on the staging network. The firewall lets that address open connections only to the main staging container on TCP 8069 and 8072; staging cannot initiate connections to Caddy. Caddy's traffic on its existing networks is unchanged. The watchdog reconnects Caddy if it is recreated while staging is running. Teardown disconnects Caddy before deleting the staging network.
+- **Firewall monitoring:** `status` prints the installed firewall rules and checks them. If a required rule or chain is missing or changed, it stops the staging containers and returns an error. A background watchdog started by `up` performs the same check every 10 seconds (`STAGING_FIREWALL_CHECK_INTERVAL`); its log is in the staging work directory under `log/firewall-watch.log`. No host cron job is used. Stopping retains the database and files for investigation; run `down` and then `up` to recreate a protected copy.
+- **Dedicated least-privilege DB role (RDS non-superuser safe):** Staging receives a freshly generated role (`STAGING_DB_ROLE`) with a random password. `up` never changes connection permissions on non-staging databases. It performs a read-only preflight for `PUBLIC` access before replacing an existing copy or dumping production, then creates the staging role and verifies with `has_database_privilege()` that it cannot connect to `PROD_DB` or any other non-staging database. If access is possible, `up` refuses and cleans up the new copy. Ownership is transferred via `GRANT <role> TO current_user` -> `ALTER ... OWNER` -> `REVOKE <role> FROM current_user` for AWS RDS non-superuser admins.
+- **Neutralization:** Before Odoo opens the staging database, the script disables webhooks, deletes web push subscriptions, devices, and push keys, disables IAP account tokens, and writes the translated company report footer as JSON.
 - **Path & deletion guards:** `STAGING_DB`, `STAGING_DB_ROLE`, `STAGING_CONTAINER`, and `STAGING_DOCKER_NETWORK` are validated against strict patterns; `STAGING_ROOT` is rejected if equal to, inside, or a parent of any live directory; `STAGING_WORK_DIR` and `STAGING_FILESTORE_DIR` must stay strictly inside `STAGING_ROOT` (never symlinks).
 - **Ordered teardown & automatic cleanup on failed create:** Teardown removes all staging containers and confirms they are gone **before** removing firewall rules and the staging network, then drops the DB, role, filestore, and work dir and fails non-zero unless every artifact is confirmed removed. Any error during `up` runs the same cleanup automatically.
+
+## One-time database connection lockdown (separate approval required)
+
+Only the administrator should run this, once, after the database owner approves the exact grants. It changes permissions on production and other non-staging databases. First print the SQL for review:
+
+```bash
+/opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --dry-run
+```
+
+After approval:
+
+```bash
+/opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --confirm-approved-lockdown
+```
+
+The command runs one transaction: it grants `CONNECT` to each database owner, the current administrator, and `STAGING_NON_STAGING_DB_CONNECT_ROLES`, then revokes `CONNECT, TEMP` from `PUBLIC` on connectable non-staging databases (excluding AWS-managed `rdsadmin`). The permissions remain after staging teardown. Any later database created on the same server must also revoke `PUBLIC` access before another staging copy is created.
 
 ## Standard staging step (every release)
 
