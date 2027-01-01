@@ -41,6 +41,7 @@ from that fallback.
 - [ ] `odoo.conf`: `db_name` set, `dbfilter = ^<database>$`, `list_db = False`, `proxy_mode = True`.
 - [ ] `web.base.url` = `https://<domain>` and `web.base.url.freeze = True`.
 - [ ] Container publishes no host ports; only the reverse proxy reaches it.
+- [ ] Database connections locked down, on both RDS and plain PostgreSQL. Set `STAGING_APP_DB_ROLE` to the application's database role and list any separate integration or backup roles in `STAGING_NON_STAGING_DB_CONNECT_ROLES`. Run `lockdown-db --check` and `--dry-run`, then `--confirm-approved-lockdown` and `--verify`, as described in the [database connection lockdown runbook](ephemeral-staging-runbook.md#default-database-connection-lockdown-every-client). Keep the rollback snapshot.
 
 ## 2. HTTPS and reverse proxy (manual)
 
@@ -176,6 +177,7 @@ scripts/client-standard/host_audit.sh --domain <domain> --database <database> \
   --backup-name <tenant>
 ```
 
+- [ ] `ephemeral-staging.sh lockdown-db --verify` passes for the database server.
 - [ ] Every database check passes: module versions, sign-in security, URL, users, company data, administrator photo, mail.
 - [ ] Every host and public check passes: config, Caddy block, daily backup, HTTPS, redirect, database manager blocked, Microsoft-only login page, websocket upgrade returns 101, Caddy websocket routing matches workers, runtime workers agree with odoo.conf.
 - [ ] Administrator can sign in with Microsoft (owner or client confirms).
@@ -183,6 +185,7 @@ scripts/client-standard/host_audit.sh --domain <domain> --database <database> \
 ## Upgrading a client
 
 - [ ] Before every module upgrade, follow [Releasing and upgrading modules](module-releases.md) and run its pre-upgrade check.
+- [ ] After an upgrade, run `ephemeral-staging.sh lockdown-db --verify` to check existing and newly added databases.
 - [ ] Upgrade module by module in order. Put each module's new code on disk only for its own upgrade step, or upgrade every module whose code changed in one `-u` run.
 
 On December 30, 2026, an upgrade failed because `erpforge_entra_sso` 1.6.2 code
