@@ -54,6 +54,8 @@ source "$CONFIG_FILE"
 : "${STAGING_IPTABLES_INPUT_CHAIN:=ERPFORGE_STG_INPUT}"
 : "${STAGING_ENABLE_EGRESS_FIREWALL:=1}"
 : "${STAGING_NON_STAGING_DB_CONNECT_ROLES:=}"
+: "${STAGING_APP_DB_ROLE:=}"
+: "${STAGING_LOCKDOWN_BACKUP_DIR:=}"
 : "${STAGING_LOCK_FILE:=/tmp/erpforge-ephemeral-staging.lock}"
 
 log() { printf '[%s] %s\n' "$(TZ=America/New_York date '+%H:%M:%S ET')" "$*"; }
@@ -730,13 +732,17 @@ do_status() {
 
 # One-time administrative permission change. Never called by up, down, or status.
 lockdown_sql() {
-  local roles sql
-  roles=$(python3 - "$STAGING_NON_STAGING_DB_CONNECT_ROLES" "$STAGING_DB_ROLE" <<'PY'
+  local roles sql configured
+  configured="$STAGING_NON_STAGING_DB_CONNECT_ROLES"
+  if [[ -n "$STAGING_APP_DB_ROLE" ]]; then
+    configured="$STAGING_APP_DB_ROLE,$STAGING_NON_STAGING_DB_CONNECT_ROLES"
+  fi
+  roles=$(python3 - "$configured" "$STAGING_DB_ROLE" <<'PY'
 import re, sys
-roles=[r.strip() for r in sys.argv[1].split(",") if r.strip()]
+roles=list(dict.fromkeys(r.strip() for r in sys.argv[1].split(",") if r.strip()))
 for r in roles:
  if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}",r) or r.upper()=="PUBLIC" or r==sys.argv[2]:
-  sys.exit(f"STOP: invalid role name in STAGING_NON_STAGING_DB_CONNECT_ROLES: {r}")
+  sys.exit(f"STOP: invalid role name in STAGING_APP_DB_ROLE or STAGING_NON_STAGING_DB_CONNECT_ROLES: {r}")
 print(", ".join("'"+r+"'" for r in roles))
 PY
 ) || return 2
@@ -749,17 +755,30 @@ DECLARE
   legit_roles text[];
 BEGIN
   legit_roles := ARRAY[current_user::text__EXTRA_ROLES__];
+  FOREACH legit_role IN ARRAY legit_roles LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = legit_role) THEN
+      RAISE EXCEPTION 'Configured database role % does not exist', legit_role;
+    END IF;
+  END LOOP;
   FOR db_rec IN
-    SELECT datname, pg_get_userbyid(datdba) AS owner
+    SELECT datname, pg_get_userbyid(datdba) AS owner, datdba
     FROM pg_database
     WHERE datallowconn
       AND datname <> '__STAGING_DB__'
       AND datname <> 'rdsadmin'
     ORDER BY datname
   LOOP
+    -- PostgreSQL can merely warn when a non-owner tries to revoke privileges.
+    IF NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+       AND NOT pg_has_role(current_user, db_rec.datdba, 'USAGE') THEN
+      RAISE EXCEPTION 'Cannot change connection permissions on database % (owner %)', db_rec.datname, db_rec.owner;
+    END IF;
     EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', db_rec.datname, db_rec.owner);
     FOREACH legit_role IN ARRAY legit_roles LOOP
       EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', db_rec.datname, legit_role);
+      IF legit_role <> current_user AND legit_role <> db_rec.owner THEN
+        EXECUTE format('GRANT TEMP ON DATABASE %I TO %I', db_rec.datname, legit_role);
+      END IF;
     END LOOP;
     EXECUTE format('REVOKE CONNECT, TEMP ON DATABASE %I FROM PUBLIC', db_rec.datname);
   END LOOP;
@@ -776,20 +795,313 @@ SQL
   printf '%s\n' "$sql"
 }
 
+# Read-only catalog snapshot, used by check, apply, verify and rollback.
+lockdown_snapshot() {
+  pg_admin <<SQL
+-- erpforge-lockdown-snapshot
+SELECT json_build_object(
+ 'name', d.datname,
+ 'oid', d.oid,
+ 'owner', pg_get_userbyid(d.datdba),
+ 'datacl', d.datacl::text,
+ 'can_change', ((SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+                OR pg_has_role(current_user, d.datdba, 'USAGE')),
+ 'current_user', current_user,
+ 'acl', coalesce((
+   SELECT json_agg(json_build_object(
+     'grantee', CASE WHEN x.grantee = 0 THEN NULL ELSE pg_get_userbyid(x.grantee) END,
+     'privilege', x.privilege_type,
+     'grantable', x.is_grantable)
+     ORDER BY x.grantee, x.privilege_type)
+   FROM aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) x
+ ), '[]'::json),
+ 'roles', coalesce((
+   SELECT json_object_agg(r.rolname, json_build_object(
+     'connect', has_database_privilege(r.oid, d.oid, 'CONNECT'),
+     'temp', has_database_privilege(r.oid, d.oid, 'TEMPORARY')))
+   FROM pg_roles r WHERE r.rolcanlogin OR r.rolname = current_user
+     OR r.rolname = NULLIF('$STAGING_APP_DB_ROLE','')
+     OR r.rolname = ANY(string_to_array(replace('$STAGING_NON_STAGING_DB_CONNECT_ROLES',' ',''),','))
+ ), '{}'::json)
+)::text
+FROM pg_database d
+WHERE d.datallowconn
+  AND d.datname <> '$STAGING_DB'
+  AND d.datname <> 'rdsadmin'
+ORDER BY d.datname;
+SQL
+}
+
+lockdown_helper() {
+  # The heredoc supplies the program on stdin; keep catalog data on fd 3.
+  python3 - "$@" 3<&0 <<'PY'
+import datetime, json, os, sys
+from pathlib import Path
+
+mode=sys.argv[1]
+args=sys.argv[2:]
+directory=Path(os.environ["STAGING_LOCKDOWN_BACKUP_DIR"])
+latest=directory/"latest"
+app=os.environ.get("STAGING_APP_DB_ROLE","")
+extras=[r.strip() for r in os.environ.get("STAGING_NON_STAGING_DB_CONNECT_ROLES","").split(",") if r.strip()]
+staging=os.environ["STAGING_DB_ROLE"]
+prod=os.environ["PROD_DB"]
+
+def fail(msg):
+ print("ERROR: "+msg,file=sys.stderr)
+ sys.exit(1)
+
+def current():
+ try:
+  with os.fdopen(3) as source:
+   rows=[json.loads(l) for l in source.read().splitlines() if l.strip()]
+  if not isinstance(rows,list) or any(not isinstance(r,dict) or "acl" not in r for r in rows):
+   raise ValueError()
+  return rows
+ except Exception:
+  fail("could not read database permissions")
+
+def problems(db):
+ out=[]
+ publics={a["privilege"] for a in db["acl"] if a["grantee"] is None}
+ if "CONNECT" in publics:out.append("PUBLIC can connect")
+ if "TEMPORARY" in publics:out.append("PUBLIC can create temporary tables")
+ roles=db.get("roles",{})
+ for r in [app or db["current_user"],db["owner"]]+extras:
+  if not roles.get(r,{}).get("connect",False):
+   out.append(f"{r} cannot connect")
+ if app and not roles.get(app,{}).get("temp",False):
+  out.append(f"{app} cannot create temporary tables")
+ if roles.get(staging,{}).get("connect",False):
+  out.append(f"staging role {staging} can connect")
+ if not db["can_change"]:
+  out.append(f"current administrator cannot change permissions (owner {db['owner']})")
+ return out
+
+def write_private(path,text):
+ fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+ with os.fdopen(fd,"w") as f:f.write(text)
+ os.chmod(path,0o600)
+
+def load(path):
+ try:
+  d=json.loads(Path(path).read_text())
+ except Exception:
+  fail(f"could not read rollback snapshot {path}")
+ if d.get("format")!=1 or d.get("prod_db")!=prod or not isinstance(d.get("databases"),list):
+  fail("rollback snapshot does not belong to this database server configuration")
+ return d
+
+def select(path=None):
+ if path:return Path(path)
+ if not latest.is_file():fail(f"no rollback snapshot in {directory}")
+ name=latest.read_text().strip()
+ if not name or Path(name).name!=name:fail("invalid latest rollback snapshot pointer")
+ return directory/name
+
+def restored(path):
+ return Path(str(path)+".restored")
+
+if mode in ("check","verify"):
+ rows=current()
+ bad=0
+ for db in rows:
+  p=problems(db)
+  if p:
+   bad+=1
+   print(f"{db['name']}\tOPEN\t"+"; ".join(p))
+  else:
+   print(f"{db['name']}\tLOCKED")
+ if mode=="check":
+  for db in rows:
+   legitimate={app or db["current_user"],db["owner"],*extras}
+   public=any(a["grantee"] is None and a["privilege"]=="CONNECT" for a in db["acl"])
+   for r,v in sorted(db.get("roles",{}).items()):
+    if not public and r not in legitimate and r!=staging and v["connect"]:
+     print(f"{db['name']}\tNOTE\tadditional role {r} can connect")
+ if mode=="verify" and (bad or not rows):
+  sys.exit(1)
+
+elif mode=="save":
+ rows=current()
+ if not rows:fail("no databases found; nothing was changed")
+ for db in rows:
+  if not db["can_change"]:
+   fail(f"cannot change permissions on database {db['name']} (owner {db['owner']}); nothing was changed")
+ directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+ os.chmod(directory,0o700)
+ previous=None
+ if latest.is_file():
+  p=select()
+  if not restored(p).exists():
+   previous=load(p)
+ if previous is not None:
+  if all(not problems(db) for db in rows):
+   print(str(select()))
+   sys.exit(0)
+  known={db["name"]:db for db in previous["databases"]}
+  merged=[]
+  for db in rows:
+   old=known.get(db["name"])
+   merged.append(old if old is not None and old["oid"]==db["oid"] else db)
+  for name,old in known.items():
+   if name not in {db["name"] for db in rows}:
+    merged.append(old)
+  rows=merged
+ now=datetime.datetime.now(datetime.timezone.utc)
+ stamp=now.strftime("%Y%m%dT%H%M%S%fZ")
+ path=directory/f"db-lockdown-{stamp}.json"
+ data={"format":1,"created_at":now.isoformat(),"prod_db":prod,"databases":rows}
+ write_private(path,json.dumps(data,indent=2)+"\n")
+ tmp=directory/".latest.tmp"
+ write_private(tmp,path.name+"\n")
+ os.replace(tmp,latest)
+ print(str(path))
+
+elif mode=="rollback-sql":
+ path=select(args[0] if args else None)
+ saved=load(path)
+ payload=json.dumps(saved["databases"],separators=(",",":"))
+ literal="'"+payload.replace("'","''")+"'"
+ tag="$erpforge_rollback$"
+ while tag in literal:tag=tag[:-1]+"x$"
+ print("BEGIN;\nDO "+tag+"\nDECLARE\n saved jsonb := "+literal+"""::jsonb;
+ item jsonb;
+ a jsonb;
+ db record;
+ cur record;
+ g oid;
+ gsql text;
+BEGIN
+ FOR item IN SELECT value FROM jsonb_array_elements(saved) LOOP
+   SELECT d.oid, d.datdba, d.datacl INTO db FROM pg_database d WHERE d.datname = item->>'name';
+   IF NOT FOUND THEN
+     -- A database removed after the lockdown cannot be restored; nothing to do.
+     CONTINUE;
+   END IF;
+   IF db.oid::bigint <> (item->>'oid')::bigint OR pg_get_userbyid(db.datdba) <> item->>'owner' THEN
+     RAISE EXCEPTION 'Rollback database % has changed identity or owner', item->>'name';
+   END IF;
+   IF NOT (SELECT rolsuper FROM pg_roles WHERE rolname=current_user)
+      AND NOT pg_has_role(current_user,db.datdba,'USAGE') THEN
+     RAISE EXCEPTION 'Cannot restore permissions on database %', item->>'name';
+   END IF;
+
+   FOR cur IN
+     SELECT x.grantee, x.privilege_type, x.is_grantable
+     FROM aclexplode(coalesce(db.datacl,acldefault('d',db.datdba))) x
+   LOOP
+     gsql := CASE WHEN cur.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(cur.grantee)) END;
+     SELECT value INTO a FROM jsonb_array_elements(item->'acl')
+       WHERE coalesce(value->>'grantee','') = CASE WHEN cur.grantee=0 THEN '' ELSE pg_get_userbyid(cur.grantee) END
+         AND value->>'privilege'=cur.privilege_type;
+     IF NOT FOUND THEN
+       EXECUTE format('REVOKE %s ON DATABASE %I FROM %s',cur.privilege_type,item->>'name',gsql);
+     ELSIF cur.is_grantable AND NOT (a->>'grantable')::boolean THEN
+       EXECUTE format('REVOKE GRANT OPTION FOR %s ON DATABASE %I FROM %s',cur.privilege_type,item->>'name',gsql);
+     END IF;
+   END LOOP;
+
+   FOR a IN SELECT value FROM jsonb_array_elements(item->'acl') LOOP
+     IF a->>'grantee' IS NULL THEN
+       g := 0; gsql := 'PUBLIC';
+     ELSE
+       SELECT r.oid INTO g FROM pg_roles r WHERE r.rolname=a->>'grantee';
+       IF NOT FOUND THEN RAISE EXCEPTION 'Rollback role % no longer exists',a->>'grantee'; END IF;
+       gsql := quote_ident(a->>'grantee');
+     END IF;
+     IF NOT EXISTS (
+       SELECT 1 FROM pg_database d,
+         LATERAL aclexplode(coalesce(d.datacl,acldefault('d',d.datdba))) x
+       WHERE d.oid=db.oid AND x.grantee=g AND x.privilege_type=a->>'privilege'
+         AND (x.is_grantable OR NOT (a->>'grantable')::boolean)
+     ) THEN
+       EXECUTE format('GRANT %s ON DATABASE %I TO %s%s',a->>'privilege',item->>'name',gsql,
+         CASE WHEN (a->>'grantable')::boolean THEN ' WITH GRANT OPTION' ELSE '' END);
+     END IF;
+   END LOOP;
+ END LOOP;
+END """+tag+";\nCOMMIT;")
+
+elif mode=="mark-restored":
+ path=select(args[0] if args else None)
+ write_private(restored(path),"restored\n")
+elif mode=="select":
+ print(str(select(args[0] if args else None)))
+else:
+ fail("unknown lockdown helper mode")
+PY
+}
+
 do_lockdown_db() {
-  local sql
-  if [[ $# -ne 2 ]]; then
-    echo "STOP: lockdown-db changes connection permissions on non-staging databases. Use --dry-run to print SQL, or --confirm-approved-lockdown after approval." >&2
+  local sql rows snapshot
+  local usage="STOP: lockdown-db changes connection permissions on non-staging databases. Use --check, --dry-run, --verify, --confirm-approved-lockdown, --rollback-dry-run [snapshot], or --rollback --confirm-approved-rollback [snapshot] after approval."
+  if [[ $# -lt 2 ]]; then
+    echo "$usage" >&2
     return 2
   fi
+  if [[ -n "$STAGING_APP_DB_ROLE" ]]; then
+    if [[ ! "$STAGING_APP_DB_ROLE" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]] || [[ "$STAGING_APP_DB_ROLE" == "$STAGING_DB_ROLE" ]] || [[ "$(printf '%s' "$STAGING_APP_DB_ROLE" | tr '[:lower:]' '[:upper:]')" == "PUBLIC" ]]; then
+      echo "STOP: invalid role name in STAGING_APP_DB_ROLE: $STAGING_APP_DB_ROLE" >&2
+      return 2
+    fi
+  fi
+  export STAGING_APP_DB_ROLE STAGING_NON_STAGING_DB_CONNECT_ROLES STAGING_DB_ROLE PROD_DIR PROD_DB
+  if [[ -z "$STAGING_LOCKDOWN_BACKUP_DIR" ]]; then
+    STAGING_LOCKDOWN_BACKUP_DIR="$PROD_DIR/backups/db-lockdown"
+  fi
+  export STAGING_LOCKDOWN_BACKUP_DIR
+
   case "$2" in
-    --dry-run) lockdown_sql ;;
+    --rollback-dry-run)
+      [[ $# -le 3 ]] || { echo "$usage" >&2; return 2; }
+      shift 2
+      lockdown_helper rollback-sql "$@"
+      ;;
+    --rollback)
+      if [[ $# -lt 3 || $# -gt 4 || "$3" != "--confirm-approved-rollback" ]]; then
+        echo "$usage" >&2
+        return 2
+      fi
+      shift 3
+      snapshot=$(lockdown_helper select "$@") || return 1
+      sql=$(lockdown_helper rollback-sql "$snapshot") || return 1
+      printf '%s\n' "$sql" | pg_admin >/dev/null || return 1
+      lockdown_helper mark-restored "$snapshot" || return 1
+      log "Database connection permissions restored from $snapshot"
+      ;;
+    --check|--verify)
+      [[ $# -eq 2 ]] || { echo "$usage" >&2; return 2; }
+      lockdown_sql >/dev/null || return $?
+      rows=$(lockdown_snapshot) || { echo "ERROR: could not read database permissions" >&2; return 1; }
+      if [[ "$2" == "--check" ]]; then
+        printf '%s\n' "$rows" | lockdown_helper check
+      else
+        printf '%s\n' "$rows" | lockdown_helper verify
+      fi
+      ;;
+    --dry-run)
+      [[ $# -eq 2 ]] || { echo "$usage" >&2; return 2; }
+      lockdown_sql
+      ;;
     --confirm-approved-lockdown)
-      sql=$(lockdown_sql)
-      printf '%s\n' "$sql" | pg_admin >/dev/null
-      log "One-time database connection lockdown completed" ;;
+      [[ $# -eq 2 ]] || { echo "$usage" >&2; return 2; }
+      sql=$(lockdown_sql) || return $?
+      rows=$(lockdown_snapshot) || { echo "ERROR: could not save database permissions; nothing was changed" >&2; return 1; }
+      snapshot=$(printf '%s\n' "$rows" | lockdown_helper save) || return 1
+      printf '%s\n' "$sql" | pg_admin >/dev/null || {
+        echo "ERROR: database lockdown failed; rollback snapshot: $snapshot" >&2
+        return 1
+      }
+      rows=$(lockdown_snapshot) || return 1
+      printf '%s\n' "$rows" | lockdown_helper verify || {
+        echo "ERROR: database lockdown verification failed; rollback snapshot: $snapshot" >&2
+        return 1
+      }
+      log "One-time database connection lockdown completed; rollback snapshot: $snapshot"
+      ;;
     *)
-      echo "STOP: lockdown-db changes connection permissions on non-staging databases. Use --dry-run to print SQL, or --confirm-approved-lockdown after approval." >&2
+      echo "$usage" >&2
       return 2 ;;
   esac
 }
@@ -807,8 +1119,8 @@ WHERE d.datallowconn
   AND a.privilege_type = 'CONNECT'
 ORDER BY d.datname;
 SQL
-)
-  existing_role=$(echo "SELECT count(*) FROM pg_roles WHERE rolname = '$STAGING_DB_ROLE';" | pg_admin)
+) || { echo "ERROR: could not check public database permissions" >&2; return 1; }
+  existing_role=$(echo "SELECT count(*) FROM pg_roles WHERE rolname = '$STAGING_DB_ROLE';" | pg_admin) || { echo "ERROR: could not check the staging database role" >&2; return 1; }
   if [[ "$existing_role" != 0 ]]; then
     existing_leaks=$(pg_admin <<SQL
 SELECT datname FROM pg_database
@@ -816,7 +1128,7 @@ WHERE datallowconn AND datname <> '$STAGING_DB'
   AND has_database_privilege('$STAGING_DB_ROLE', datname, 'CONNECT')
 ORDER BY datname;
 SQL
-)
+) || { echo "ERROR: could not check staging database permissions" >&2; return 1; }
   fi
   if [[ -n "$public_dbs$existing_leaks" ]]; then
     echo "ERROR: staging could connect to non-staging database(s): $(printf '%s\n%s\n' "$public_dbs" "$existing_leaks" | sed '/^$/d' | sort -u | paste -sd, -)" >&2
@@ -1181,5 +1493,5 @@ case "$ACTION" in
   down) do_down ;;
   status) do_status ;;
   lockdown-db) do_lockdown_db "$@" ;;
-  *) echo "Usage: $0 {up|down|status}" >&2; echo "       $0 lockdown-db {--dry-run|--confirm-approved-lockdown}" >&2; exit 2 ;;
+  *) echo "Usage: $0 {up|down|status}" >&2; echo "       $0 lockdown-db {--check|--dry-run|--confirm-approved-lockdown|--verify|--rollback-dry-run|--rollback --confirm-approved-rollback}" >&2; exit 2 ;;
 esac
