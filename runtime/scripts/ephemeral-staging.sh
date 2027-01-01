@@ -1344,6 +1344,9 @@ SQL
 db_user = $STAGING_DB_ROLE
 db_password = $stg_db_pass
 db_name = $STAGING_DB
+; Odoo checks DB existence via db_system (default 'postgres'); the CONNECT
+; lockdown blocks the staging role there, so point it at the staging DB.
+db_system = $STAGING_DB
 dbfilter = ^$STAGING_DB$
 list_db = False
 proxy_mode = True
