@@ -19,3 +19,7 @@ alwaysApply: false
 
 If a task seems to require production shell or unredacted PHI, **stop** and ask
 a human. The control plane will refuse those actions in code.
+
+## On-demand ephemeral staging
+
+When a host uses a permanent staging URL with on-demand copies (`docs/ephemeral-staging-runbook.md`), run `/opt/erpforge/scripts/staging-up.sh` (`ephemeral-staging.sh up`) before testing/review and `/opt/erpforge/scripts/staging-down.sh` (`ephemeral-staging.sh down`) immediately after go-live so no standing copy of production or patient data remains.

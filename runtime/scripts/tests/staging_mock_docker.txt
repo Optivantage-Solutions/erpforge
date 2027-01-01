@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+state=Path(__STATE__)
+a=sys.argv[1:]
+def has(n): return (state/n).exists()
+def touch(n): (state/n).touch()
+def rm(n): (state/n).unlink(missing_ok=True)
+def log():
+ with (state/"events.log").open("a") as f: f.write("docker "+" ".join(a)+"\n")
+def done(s=None,rc=0):
+ if s is not None: print(s)
+ sys.exit(rc)
+
+if a[:1]==["network"]:
+ if a[1:2]==["inspect"] and "-f" in a:
+  log()
+  if not has("net_exists"): done(rc=1)
+  done("bridge|false|172.30.240.0/24|br-ef-stg|false")
+ if a[1:2]==["connect"]:
+  log(); touch("caddy_attached"); done()
+ if a[1:2]==["disconnect"]:
+  log(); rm("caddy_attached"); done()
+ if a[1:2]==["rm"] and has("caddy_attached"):
+  log(); done("network still has Caddy",1)
+if a[:1]==["inspect"] and a[-1:] == ["erpforge-caddy-1"]:
+ log()
+ fmt=a[2] if len(a)>2 and a[1]=="-f" else ""
+ if "State.Running" in fmt: done("true")
+ if "NetworkSettings.Networks" in fmt:
+  if not has("caddy_attached"): done("")
+  done("configured" if "}}configured" in fmt else "172.30.240.254")
+ done("caddy-id")
+if a[:1]==["inspect"] and a[-1:]==["erpforge-staging-ephemeral"] and has("container_stopped"):
+ log()
+ if any("State.Running" in x for x in a): done("false")
+if a[:1] in (["stop"],["kill"]):
+ log()
+ if a[-1]=="erpforge-staging-ephemeral": touch("container_stopped")
+ done()
+if a[:1]==["rm"]:
+ rm("container_stopped")
+if a[:1]==["exec"] and any("psql" in x for x in a):
+ sql=sys.stdin.read()
+ if "aclexplode" in sql:
+  log()
+  with (state/"sql.log").open("a") as f: f.write(sql+"\n")
+  if has("public_connect"): print("prod_db")
+  done()
+ if "REVOKE CONNECT, TEMP" in sql:
+  log()
+  with (state/"sql.log").open("a") as f: f.write(sql+"\n")
+  rm("public_connect")
+  done()
+ p=subprocess.run([str(Path(__file__).with_name("docker-base"))]+a,input=sql,text=True)
+ sys.exit(p.returncode)
+os.execv(str(Path(__file__).with_name("docker-base")),["docker-base"]+a)
