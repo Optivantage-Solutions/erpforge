@@ -13,6 +13,7 @@ Use a permanent staging URL (for example `https://staging.<client-domain>`) back
    - `PROD_DB`, `STAGING_DOMAIN`, `STAGING_DB` (must contain `staging`, lowercase alphanumeric/underscore only)
    - `STAGING_ROOT=/opt/erpforge-staging` (must not equal, sit inside, or be a parent of `/opt/erpforge` or `/opt/erpforge/filestore`)
    - Optional `STAGING_DNS_SERVERS` (comma-separated non-loopback IPv4 resolver IPs; defaults to non-loopback `nameserver` entries from `/etc/resolv.conf`)
+   - `STAGING_APP_DB_ROLE` (the application's database role, used by the default database connection lockdown)
    - Optional `STAGING_NON_STAGING_DB_CONNECT_ROLES` (extra legitimate roles besides the RDS admin that need `CONNECT` on non-staging DBs once `PUBLIC` `CONNECT` is revoked)
    - Optional `STAGING_PASSTHROUGH_ENV_KEYS` (comma-separated list of vertical-specific keys such as encryption keys to pass from `/opt/erpforge/.env`)
    - Optional `STAGING_EXTRA_NEUTRALIZE_SQL` (path to a vertical/client-specific neutralization SQL file — for example `/opt/erpforge/thrive-neutralize.sql` to disable routing/AWS Location settings on Thrive. If configured, the script fails closed when the file is missing or unreadable.)
@@ -29,21 +30,54 @@ Use a permanent staging URL (for example `https://staging.<client-domain>`) back
 - **Path & deletion guards:** `STAGING_DB`, `STAGING_DB_ROLE`, `STAGING_CONTAINER`, and `STAGING_DOCKER_NETWORK` are validated against strict patterns; `STAGING_ROOT` is rejected if equal to, inside, or a parent of any live directory; `STAGING_WORK_DIR` and `STAGING_FILESTORE_DIR` must stay strictly inside `STAGING_ROOT` (never symlinks).
 - **Ordered teardown & automatic cleanup on failed create:** Teardown removes all staging containers and confirms they are gone **before** removing firewall rules and the staging network, then drops the DB, role, filestore, and work dir and fails non-zero unless every artifact is confirmed removed. Any error during `up` runs the same cleanup automatically.
 
-## One-time database connection lockdown (separate approval required)
+## Default database connection lockdown (every client)
 
-Only the administrator should run this, once, after the database owner approves the exact grants. It changes permissions on production and other non-staging databases. First print the SQL for review:
+Every new client database server should restrict database connections by default, including clients that do not run staging. This works with Amazon RDS (a non-superuser administrator, such as a member of `rds_superuser`) and with plain PostgreSQL (a superuser or the database owner). Applying or reverting it on an existing server requires the database owner's approval.
+
+Configuration in `/opt/erpforge/staging.env` (or `ERPFORGE_STAGING_CONF`):
+
+- `STAGING_APP_DB_ROLE`: the PostgreSQL role the application connects as (`db_user` in `odoo.conf`). Set this for every client. If unset, the administrator used by the script is assumed to be the application role, for compatibility with existing installations.
+- `STAGING_NON_STAGING_DB_CONNECT_ROLES`: optional comma-separated list of other legitimate roles, such as backup, reporting, deployment, or API integration roles that connect directly to PostgreSQL. Web logins and integrations that go through the application use the application's database role.
+- `STAGING_LOCKDOWN_BACKUP_DIR`: optional private directory for rollback snapshots. Defaults to `$PROD_DIR/backups/db-lockdown`.
+
+The staging role (`STAGING_DB_ROLE`) and `PUBLIC` cannot be added to these lists.
+
+Review the current state and print the proposed SQL:
 
 ```bash
+/opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --check
 /opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --dry-run
 ```
+
+`--check` is read-only and reports each database as locked or open. After lockdown it also notes other login roles that can still connect. Before applying, check `pg_stat_activity` and all jobs and services on the host to identify every database user. `--dry-run` only prints SQL.
 
 After approval:
 
 ```bash
 /opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --confirm-approved-lockdown
+/opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --verify
 ```
 
-The command runs one transaction: it grants `CONNECT` to each database owner, the current administrator, and `STAGING_NON_STAGING_DB_CONNECT_ROLES`, then revokes `CONNECT, TEMP` from `PUBLIC` on connectable non-staging databases (excluding AWS-managed `rdsadmin`). The permissions remain after staging teardown. Any later database created on the same server must also revoke `PUBLIC` access before another staging copy is created.
+The command first saves the current database permissions in a private (mode 600) JSON snapshot. It then runs one transaction: it grants `CONNECT` to each database owner, the current administrator, `STAGING_APP_DB_ROLE`, and `STAGING_NON_STAGING_DB_CONNECT_ROLES`, grants `TEMP` to the additional configured roles, and revokes `CONNECT, TEMP` from `PUBLIC`. Every database is discovered at run time. It skips the staging database, databases that do not allow connections, and AWS-managed `rdsadmin`. If the administrator cannot change a database, or a configured role does not exist, it stops without changing anything. Re-running it is safe and keeps the original rollback snapshot while the lockdown is in place.
+
+`--verify` is read-only and exits non-zero if a database is not locked, a required role lacks access, or the staging role can connect. Applying also runs this verification. Afterwards, confirm the application's login page, sign-in provider, integrations, and backup job still work. The change does not terminate existing connections.
+
+The permissions remain after staging teardown. Any later database created on the same server must also be locked down before another staging copy is created.
+
+### Rollback
+
+Preview the saved rollback SQL, then restore the previous permissions:
+
+```bash
+/opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --rollback-dry-run
+/opt/erpforge/scripts/ephemeral-staging.sh lockdown-db --rollback --confirm-approved-rollback
+```
+
+Both accept an optional snapshot path; otherwise they use the latest snapshot. Rollback runs in one transaction and refuses if a database was recreated or changed owner. Databases deleted since the snapshot are skipped. Rollback reopens any public access that existed before, so use it only for recovery.
+
+### RDS and plain PostgreSQL
+
+The permissions are the same on both. The script runs `psql` through the application container as that container's configured database user. That user must be a superuser or have the privileges of each database owner. If it does not, stop and have the database owner apply the change; do not grant the application additional privileges just to run this command. Keep network firewalls and `pg_hba.conf` controls in place.
 
 ## Standard staging step (every release)
 

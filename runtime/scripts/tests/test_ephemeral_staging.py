@@ -588,3 +588,113 @@ def test_teardown_fails_when_database_still_exists(tmp_path):
     down = subprocess.run(["bash", str(SCRIPT), "down"], check=False, env=env, capture_output=True, text=True)
     assert down.returncode != 0
     assert "teardown incomplete" in down.stderr
+
+
+def test_lockdown_uses_configured_roles_and_restores_saved_permissions(tmp_path):
+    env, conf, state, _, prod, _ = _setup_mock_env(tmp_path)
+    with conf.open("a") as f:
+        f.write("STAGING_APP_DB_ROLE=client_app\nSTAGING_NON_STAGING_DB_CONNECT_ROLES=client_backup,client_app\n")
+    (state / "public_connect").touch()
+
+    check = _run(env, "lockdown-db", "--check")
+    assert check.returncode == 0, check.stderr
+    assert "PUBLIC can connect" in check.stdout
+    assert _run(env, "lockdown-db", "--verify").returncode == 1
+    dry = _run(env, "lockdown-db", "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert dry.stdout.count("'client_app'") == 1
+    assert "'client_backup'" in dry.stdout
+    assert not (prod / "backups").exists()
+    assert not (state / "sql.log").exists()
+
+    applied = _run(env, "lockdown-db", "--confirm-approved-lockdown")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    snapshots = list((prod / "backups" / "db-lockdown").glob("*.json"))
+    assert len(snapshots) == 1
+    snapshot = snapshots[0]
+    assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600
+    assert stat.S_IMODE(snapshot.parent.stat().st_mode) == 0o700
+    saved = json.loads(snapshot.read_text())
+    assert any(a["grantee"] is None and a["privilege"] == "CONNECT" for a in saved["databases"][0]["acl"])
+    assert _run(env, "lockdown-db", "--verify").returncode == 0
+    assert _run(env, "lockdown-db", "--confirm-approved-lockdown").returncode == 0
+    assert list((prod / "backups" / "db-lockdown").glob("*.json")) == snapshots
+
+    assert _run(env, "lockdown-db", "--rollback").returncode == 2
+    preview = _run(env, "lockdown-db", "--rollback-dry-run")
+    assert preview.returncode == 0, preview.stderr
+    assert "BEGIN;" in preview.stdout and "COMMIT;" in preview.stdout
+    assert not (state / "public_connect").exists()
+
+    restored = _run(env, "lockdown-db", "--rollback", "--confirm-approved-rollback")
+    assert restored.returncode == 0, restored.stdout + restored.stderr
+    assert (state / "public_connect").exists()
+    assert Path(str(snapshot) + ".restored").exists()
+
+    # A new lockdown after rollback records a fresh original state.
+    assert _run(env, "lockdown-db", "--confirm-approved-lockdown").returncode == 0
+    assert len(list((prod / "backups" / "db-lockdown").glob("*.json"))) == 2
+
+
+@pytest.mark.parametrize("role", ["PUBLIC", "public", "acme_staging_ephemeral_user", "bad;role", "one,two"])
+def test_lockdown_rejects_invalid_application_role(tmp_path, role):
+    env, conf, state, _, prod, _ = _setup_mock_env(tmp_path)
+    with conf.open("a") as f:
+        f.write(f"STAGING_APP_DB_ROLE={role}\n")
+    (state / "public_connect").touch()
+    res = _run(env, "lockdown-db", "--confirm-approved-lockdown")
+    assert res.returncode != 0
+    assert (state / "public_connect").exists()
+    assert not (state / "sql.log").exists()
+    assert not (prod / "backups").exists()
+
+
+@pytest.mark.parametrize("failure", ["unowned_db", "snapshot_fail"])
+def test_lockdown_stops_before_changes_when_ownership_or_snapshot_fails(tmp_path, failure):
+    env, _, state, _, prod, _ = _setup_mock_env(tmp_path)
+    (state / "public_connect").touch()
+    (state / failure).touch()
+    res = _run(env, "lockdown-db", "--confirm-approved-lockdown")
+    assert res.returncode != 0
+    assert (state / "public_connect").exists()
+    assert not (state / "sql.log").exists()
+    assert not (prod / "backups").exists()
+
+
+@pytest.mark.parametrize("failure", ["ignore_lockdown", "staging_leak"])
+def test_lockdown_fails_verification_and_keeps_rollback_snapshot(tmp_path, failure):
+    env, conf, state, *_ = _setup_mock_env(tmp_path)
+    custom = tmp_path / "custom-snapshots"
+    with conf.open("a") as f:
+        f.write(f"STAGING_LOCKDOWN_BACKUP_DIR={custom}\n")
+    (state / "public_connect").touch()
+    (state / failure).touch()
+    res = _run(env, "lockdown-db", "--confirm-approved-lockdown")
+    assert res.returncode != 0
+    assert "verification failed" in res.stderr
+    assert _run(env, "lockdown-db", "--verify").returncode == 1
+    snapshot, = custom.glob("*.json")
+
+    data = json.loads(snapshot.read_text())
+    data["prod_db"] = "another_database"
+    snapshot.write_text(json.dumps(data))
+    res = _run(env, "lockdown-db", "--rollback", "--confirm-approved-rollback", str(snapshot))
+    assert res.returncode != 0
+    assert "does not belong" in res.stderr
+
+
+def test_up_refuses_without_changes_when_permission_query_fails(tmp_path):
+    env, _, state, root, _, _ = _setup_mock_env(tmp_path)
+    wrapper = tmp_path / "bin" / "docker"
+    text = wrapper.read_text()
+    wrapper.write_text(text.replace(
+        ' if "aclexplode" in sql:',
+        ' if "aclexplode" in sql:\n  done(rc=1)\n if False:',
+        1,
+    ))
+    (state / "container_exists").touch()
+    res = _run(env, "up")
+    assert res.returncode != 0
+    assert "could not check public database permissions" in res.stderr
+    assert (state / "container_exists").exists()
+    assert not (root / "ephemeral").exists()

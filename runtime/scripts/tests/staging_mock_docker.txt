@@ -46,6 +46,35 @@ if a[:1]==["rm"]:
  rm("container_stopped")
 if a[:1]==["exec"] and any("psql" in x for x in a):
  sql=sys.stdin.read()
+ if "-- erpforge-lockdown-snapshot" in sql:
+  import json
+  log()
+  if has("snapshot_fail"): done(rc=1)
+  public=has("public_connect")
+  conf=(Path(__STATE__).parent/"staging.env").read_text()
+  configured=[]
+  for line in conf.splitlines():
+   if line.startswith(("STAGING_APP_DB_ROLE=","STAGING_NON_STAGING_DB_CONNECT_ROLES=")):
+    configured += [x.strip() for x in line.split("=",1)[1].split(",") if x.strip()]
+  acl=[{"grantee":"erp_admin","privilege":v,"grantable":True} for v in ["CREATE","CONNECT","TEMPORARY"]]
+  if public:
+   acl += [{"grantee":None,"privilege":v,"grantable":False} for v in ["CONNECT","TEMPORARY"]]
+  roles={"erp_admin":{"connect":True,"temp":True}}
+  for role in configured:
+   roles[role]={"connect":public or has("configured_grants") or role=="erp_admin",
+                "temp":public or has("configured_grants") or role=="erp_admin"}
+   if has("configured_grants") and role!="erp_admin":
+    acl += [{"grantee":role,"privilege":v,"grantable":False} for v in ["CONNECT","TEMPORARY"]]
+  if has("staging_leak"):
+   roles["acme_staging_ephemeral_user"]={"connect":True,"temp":False}
+  print(json.dumps({"name":"prod_db","oid":100,"owner":"erp_admin","datacl":None,"can_change":not has("unowned_db"),"current_user":"erp_admin","acl":acl,"roles":roles}))
+  done()
+ if "Rollback database" in sql:
+  log()
+  with (state/"sql.log").open("a") as f:f.write(sql+"\n")
+  touch("public_connect")
+  rm("configured_grants")
+  done()
  if "aclexplode" in sql:
   log()
   with (state/"sql.log").open("a") as f: f.write(sql+"\n")
@@ -54,7 +83,9 @@ if a[:1]==["exec"] and any("psql" in x for x in a):
  if "REVOKE CONNECT, TEMP" in sql:
   log()
   with (state/"sql.log").open("a") as f: f.write(sql+"\n")
-  rm("public_connect")
+  if not has("ignore_lockdown"):
+   rm("public_connect")
+   touch("configured_grants")
   done()
  p=subprocess.run([str(Path(__file__).with_name("docker-base"))]+a,input=sql,text=True)
  sys.exit(p.returncode)
