@@ -431,7 +431,7 @@ PY
 
 check_firewall() {
   local mode="${1:-quiet}"
-  local actual="" chain rules missing=0 expected required
+  local actual="" chain rules missing=0 required
   for chain in FORWARD DOCKER-USER INPUT "$STAGING_IPTABLES_CHAIN" "$STAGING_IPTABLES_INPUT_CHAIN"; do
     rules=$(iptables -S "$chain" 2>/dev/null || true)
     actual+="$rules"$'\n'
@@ -1169,8 +1169,8 @@ do_up() {
   UP_SUCCEEDED=0
   trap cleanup_failed_up EXIT ERR
 
-  mkdir -p -m 700 "$STAGING_ROOT" "$STAGING_WORK_DIR" "$STAGING_WORK_DIR/config" "$STAGING_WORK_DIR/addons" "$STAGING_WORK_DIR/log"
-  mkdir -p -m 700 "$(dirname "$STAGING_FILESTORE_DIR")" "$STAGING_FILESTORE_DIR"
+  mkdir -p "$STAGING_ROOT" "$STAGING_WORK_DIR" "$STAGING_WORK_DIR/config" "$STAGING_WORK_DIR/addons" "$STAGING_WORK_DIR/log"
+  mkdir -p "$(dirname "$STAGING_FILESTORE_DIR")" "$STAGING_FILESTORE_DIR"
 
   # 1. Read-only dump of live DB
   local dump="$STAGING_WORK_DIR/prod.dump"
