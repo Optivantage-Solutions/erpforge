@@ -590,6 +590,62 @@ def test_teardown_fails_when_database_still_exists(tmp_path):
     assert "teardown incomplete" in down.stderr
 
 
+def _alive(pid):
+    try:
+        stat_fields = Path(f"/proc/{pid}/stat").read_text().split()
+    except FileNotFoundError:
+        return False
+    return stat_fields[2] != "Z"
+
+
+@pytest.mark.parametrize("failure", ["container", "upgrade_container", "docker_list"])
+def test_teardown_keeps_watchdog_until_containers_are_confirmed_removed(tmp_path, failure):
+    env, _, state, root, _, _ = _setup_mock_env(tmp_path, sticky_container=failure == "container")
+    up = _run(env, "up")
+    assert up.returncode == 0, up.stdout + up.stderr
+    pidfile = root / "ephemeral" / "firewall-watch.pid"
+    pid = int(pidfile.read_text())
+
+    blocker = {
+        "container": "container_exists",
+        "upgrade_container": "upgrade_container_exists",
+        "docker_list": "docker_ps_fail",
+    }[failure]
+    (state / blocker).touch()
+    if failure == "upgrade_container":
+        # Make the upgrade container survive removal.
+        wrapper = tmp_path / "bin" / "docker"
+        original = wrapper.read_text()
+        wrapper.write_text(original.replace(
+            'if a[:1]==["rm"]:\n',
+            'if a[:1]==["rm"] and a[-1].endswith("-upgrade") and has("keep_upgrade"): done()\nif a[:1]==["rm"]:\n',
+            1,
+        ))
+        (state / "keep_upgrade").touch()
+
+    down = _run(env, "down")
+    assert down.returncode != 0
+    assert pidfile.exists() and _alive(pid)
+    assert (state / "fw_egress_active").exists()
+    assert (state / "fw_input_active").exists()
+    assert "erpforge-staging-ephemeral" in (state / "watchdog-during-removal").read_text()
+
+    if failure == "container":
+        base = tmp_path / "bin" / "docker-base"
+        base.write_text(base.read_text().replace('STICKY_CONTAINER="1"', 'STICKY_CONTAINER="0"'))
+    elif failure == "upgrade_container":
+        (state / "keep_upgrade").unlink()
+    else:
+        (state / "docker_ps_fail").unlink()
+
+    down = _run(env, "down")
+    assert down.returncode == 0, down.stdout + down.stderr
+    assert not _alive(pid)
+    assert not (state / "container_exists").exists()
+    assert not (state / "upgrade_container_exists").exists()
+    assert not (state / "fw_egress_active").exists()
+
+
 def test_lockdown_uses_configured_roles_and_restores_saved_permissions(tmp_path):
     env, conf, state, _, prod, _ = _setup_mock_env(tmp_path)
     with conf.open("a") as f:

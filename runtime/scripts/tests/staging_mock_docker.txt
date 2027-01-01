@@ -43,6 +43,21 @@ if a[:1] in (["stop"],["kill"]):
  if a[-1]=="erpforge-staging-ephemeral": touch("container_stopped")
  done()
 if a[:1]==["rm"]:
+ watch=Path(__STATE__).parent/"staging_root"/"ephemeral"/"firewall-watch.pid"
+ if watch.exists():
+  pid=int(watch.read_text())
+  try:
+   if b"_firewall-watch" in Path(f"/proc/{pid}/cmdline").read_bytes():
+    with (state/"watchdog-during-removal").open("a") as f: f.write(a[-1]+"\n")
+  except FileNotFoundError:
+   pass
+if a[:1]==["ps"]:
+ log()
+ if has("docker_ps_fail"): done(rc=1)
+ if has("container_exists"): print("erpforge-staging-ephemeral")
+ if has("upgrade_container_exists"): print("erpforge-staging-ephemeral-upgrade")
+ done()
+if a[:1]==["rm"]:
  rm("container_stopped")
 if a[:1]==["exec"] and any("psql" in x for x in a):
  sql=sys.stdin.read()
