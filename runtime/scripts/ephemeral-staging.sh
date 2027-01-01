@@ -631,14 +631,24 @@ do_down() {
   t0=$(date +%s.%N)
   log "Tearing down staging ($STAGING_CONTAINER, $STAGING_DB, $STAGING_DB_ROLE)"
 
-  stop_watchdog
-  # 1. Remove staging containers FIRST and confirm they are gone before touching firewall rules.
+  local remaining
+  # 1. Keep the watchdog running while removing staging containers.
   docker rm -f "$STAGING_UPGRADE_CONTAINER" >/dev/null 2>&1 || true
   docker rm -f "$STAGING_CONTAINER" >/dev/null 2>&1 || true
   if docker inspect "$STAGING_CONTAINER" >/dev/null 2>&1 || docker inspect "$STAGING_UPGRADE_CONTAINER" >/dev/null 2>&1; then
     echo "ERROR: refusing to remove firewall rules while a staging container still exists" >&2
     return 1
   fi
+  # A failed inspect can also mean Docker itself is unavailable. Require a successful listing.
+  if ! remaining=$(docker ps -a --format '{{.Names}}'); then
+    echo "ERROR: could not confirm staging containers are removed; retaining watchdog and firewall rules" >&2
+    return 1
+  fi
+  if grep -Fxq -e "$STAGING_CONTAINER" -e "$STAGING_UPGRADE_CONTAINER" <<<"$remaining"; then
+    echo "ERROR: refusing to remove firewall rules while a staging container still exists" >&2
+    return 1
+  fi
+  stop_watchdog
 
   # 2. Only after containers are confirmed gone, disconnect Caddy and remove firewall rules and network.
   if ! disconnect_caddy; then
