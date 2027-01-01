@@ -335,6 +335,8 @@ def test_mocked_up_creates_ipv6_off_network_and_applies_firewall_before_any_cont
     stg_conf = (stg_root / "ephemeral" / "config" / "odoo.conf").read_text(encoding="utf-8")
     stg_env = (stg_root / "ephemeral" / "container.env").read_text(encoding="utf-8")
     assert "db_user = acme_staging_ephemeral_user" in stg_conf
+    # CONNECT lockdown: Odoo's existence check must not need the server's "postgres" DB
+    assert "db_system = acme_staging_ephemeral" in stg_conf
     assert "SUPER_SECRET_PROD_PW" not in stg_conf
     assert "SUPER_SECRET_PROD_PW" not in stg_env
     assert "SMARTSHEET_ACCESS_TOKEN" not in stg_env
